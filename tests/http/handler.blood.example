@@ -23,8 +23,63 @@ pub fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 }
 
 test "consumer http" {
+    let opts = graphql_server_http.Options {}
+    assert opts.path == "/graphql"
     let handler = adapter()
     let output = std.bytes.Bytes.new()
     handler.reply.write(mut output, [], false, .Full)
     assert std.text.ends_with(output.into_str_lossy(), "\r\n\r\n0.1.0")
+}
+
+struct App { count: u64 = 0 }
+impl graphql_server.Resolver<str> for App {
+    fn resolve(mut app: Self,ctx: str,id: u64,key: str,parent: graphql.Node,args: graphql_server.Variables) -> Result<Option<graphql.Node>,graphql_server.Problem> {
+        if key == "bad" { return .Err(graphql_server.Problem { message: "private" }) }
+        if key == "write" { app.count += 1 }
+        if key == "count" || key == "write" { return .Ok(.Some(graphql_server.string_value("${app.count}"))) }
+        if args.values.get_view("id") is .Some(v) { return .Ok(.Some(graphql_server.string_value(v.value))) }
+        .Ok(.Some(graphql_server.string_value(ctx)))
+    }
+}
+@derive(Copy)
+struct Identity {}
+impl graphql_server_http.Factory<str> for Identity {
+    fn context(factory: Self,authorization: str) -> Option<graphql_server_http.Context<str>> {
+        if authorization == "denied" { return .None }
+        .Some(graphql_server_http.Context { value: if authorization == "Bearer demo" { "Ada" } else { "guest" }, request_id: "example" })
+    }
+}
+
+struct ClockProbe { ticks: u64 = 0 }
+impl graphql_server.Hooks for ClockProbe {
+    fn now(h: Self) -> u64 { h.ticks }
+    fn cancelled(mut h: Self) -> bool { h.ticks += 1
+        h.ticks > 10000 }
+    fn event(mut h: Self,plugin: str,event: graphql_server.Event,mut local: graphql_server.Local) -> Option<graphql_server.Problem> { .None }
+    fn validate(h: Self,operation: graphql.Node) -> Option<graphql_server.Problem> { .None }
+    fn format(h: Self,e: graphql_server.Problem) -> str { "Internal server error" }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let config = graphql_server.Config { limits: graphql_server.Limits { aliases: 1 }, sdl: .Some("type Query { hello(id: ID): String count: String bad: String } type Mutation { write: String }") }
+    let .Ok(srv) = graphql_server.server(move config,ClockProbe {}) else { return }
+    let started = try graphql_server.start(mut srv)
+    if started.is_err() { return }
+    let h = graphql_server_http.Handler<str,ClockProbe,App,Identity> { server: move srv, resolver: App {}, factory: Identity {}, options: graphql_server_http.Options { path: "/api/graphql", max_body: 1024 } }
+    let port = try { std.num.parse_u64(std.os.args()[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => return }
+    let listener = http.listen_on(0x7f000001,port.to_u16())?
+    defer std.sys.Net.close_quiet(move listener)
+    http.serve_handler(listener,mut h,http.Config { max_body: 1024 },16)?
+}
+
+test "consumer http route" {
+    let raw = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let head = http.parse_head(raw,raw.len())?
+    assert !graphql_server_http.matches(graphql_server_http.Options { path: "/api/graphql" },head,raw)
+    let .Ok(srv) = graphql_server.server(graphql_server.Config { sdl: .Some("type Query { hello: String }") },graphql_server.Plain {}) else { assert false
+        return }
+    graphql_server.start(mut srv)?
+    let app = App {}
+    let response = graphql_server.execute_operation(mut srv,graphql_server.Request { query: "{ hello }" },"Ada",mut app)
+    assert graphql_server.response_json(response) == "{\"data\":{\"hello\":\"Ada\"}}"
 }

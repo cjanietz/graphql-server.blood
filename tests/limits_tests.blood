@@ -1,0 +1,97 @@
+namespace graphql_server
+
+@derive(Copy)
+struct Timer { tick: u64 = 0, deadline: u64 = 1000, closed: u64 = 0 }
+impl Hooks for Timer {
+    fn now(h: Self) -> u64 { h.tick }
+    fn cancelled(mut timer: Self) -> bool { timer.tick += 1
+        timer.tick >= timer.deadline }
+    fn event(mut timer: Self,plugin: str,event: Event,mut local: Local) -> Option<Problem> {
+        if event.stage == .Request && event.closing { timer.closed += 1 }
+        if event.stage == .Field && event.closing { timer.tick = 100 }
+        .None
+    }
+    fn validate(h: Self,op: graphql.Node) -> Option<Problem> { .None }
+    fn format(h: Self,e: Problem) -> str { "Internal server error" }
+}
+
+test "limit boundaries" {
+    let source = "#x\n{ a:numbers }"
+    let cfg = Config { schema: .Some(sample_schema()?),max_bytes: source.len(),max_tokens: 5,max_comments: 1,max_depth: 1,
+        limits: Limits { aliases: 1,depth: 1,cost: 10,errors: 1 } }
+    let .Ok(srv) = server(move cfg,Timer {}) else { assert false
+        return }
+    start(mut srv)?
+    let spy = Spy {}
+    let req = Request { query: source.clone() }
+    let r = execute_operation(mut srv,req,"",mut spy)
+    assert r.data.is_some() && spy.calls.len() == 1
+    assert response_json(r).contains("INTERNAL_SERVER_ERROR")
+    srv.config.max_bytes -= 1
+    assert response_json(execute_operation(mut srv,req,"",mut spy)).contains("OPERATION_LIMIT_EXCEEDED")
+    srv.config.max_bytes = 1000
+    srv.config.max_tokens = 100
+    srv.config.max_depth = 10
+    let deep = Request { query: "{ ...A } fragment A on Query { viewer { name } }" }
+    assert response_json(execute_operation(mut srv,deep,"",mut spy)).contains("OPERATION_LIMIT_EXCEEDED")
+    srv.config.introspection = false
+    let hidden = Request { query: "{ ...A } fragment A on Query { x:__schema { queryType { name } } }" }
+    assert execute_operation(mut srv,hidden,"",mut spy).data.is_none()
+    assert execute_operation(mut srv,Request { query: "{ __typename }" },"",mut spy).data.is_some()
+    assert spy.calls.len() == 1
+}
+
+test "deadline and cancellation" {
+    let .Ok(srv) = server(Config { schema: .Some(sample_schema()?),plugins: ["clock"] },Timer { deadline: 101 }) else { assert false
+        return }
+    start(mut srv)?
+    let spy = Spy {}
+    let req = Request { query: "mutation { write read }" }
+    let r = execute_operation(mut srv,req,"",mut spy)
+    assert spy.calls == ["write"] && srv.hooks.closed == 1
+    assert response_json(r).contains("OPERATION_LIMIT_EXCEEDED")
+    assert execute_operation(mut srv,req,"",mut spy).data.is_none()
+    assert spy.calls.len() == 1 && srv.active == 0
+    let safe = safe_failure(srv.hooks,Problem { message: "Invalid page",code: "BAD_USER_INPUT" })
+    assert response_json(safe).contains("Invalid page") && response_json(safe).contains("BAD_USER_INPUT")
+    let masked = response_json(safe_failure(srv.hooks,Problem { message: "secret" }))
+    assert masked.contains("INTERNAL_SERVER_ERROR") && !masked.contains("secret")
+}
+
+test "list cost" {
+    let .Ok(s) = compile_schema("type Query { items(first:Int): [Int] }") else { assert false
+        return }
+    let .Ok(p) = prepare(s,"query Q($$n:Int){items(first:$$n)}") else { assert false
+        return }
+    let op = p.tree.root.children[0]
+    let vars = Variables {}
+    for size in [2u64,5u64] {
+        vars.values.insert("n",graphql.Node { kind: .IntValue, value: "$size" })
+        assert complexity(s,p,op,vars,Limits {})? == size
+    }
+    let limits = Limits {}
+    limits.weights.insert("Query.items",18446744073709551615u64)
+    let overflow = try complexity(s,p,op,vars,limits)
+    assert overflow.is_err()
+}
+
+pub fn bench_limits(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(s) = compile_schema("type Query { node: Query ids(values:[ID]): Int }") else { return 0 }
+    let source = "query Q($$v:[ID]){...F0} "
+    for i in 0..18 { source.push("fragment F$i on Query { node { ...F${i+1} } } ") }
+    source.push("fragment F18 on Query { ids(values:$$v) }")
+    let .Ok(p) = prepare(s,source) else { return 0 }
+    let raw = Variables {}
+    let list = graphql.Node { kind: .ListValue }
+    for i in 0..1024 { list.children.push(string_value("$i")) }
+    raw.values.insert("v",move list)
+    let total = 0u64
+    while b.step() {
+        let op = p.tree.root.children[0]
+        let converted = try variables(s,op,raw)
+        let .Ok(vars) = converted else { return 0 }
+        let cost = try complexity(s,p,op,vars,Limits {})
+        if cost is .Ok(n) { total += n }
+    }
+    total
+}

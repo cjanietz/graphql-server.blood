@@ -33,6 +33,9 @@ jobs:
           git diff --exit-code -- package.lock tests/http/package.lock
       - name: Verify library and consumers
         run: sh tests/verify.sh
+      - name: Install the pushed revision in a fresh client
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: sh tests/git-consumer.sh "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
       - name: Address sanitizer
         if: github.event_name == 'schedule'
         run: blood test --asan

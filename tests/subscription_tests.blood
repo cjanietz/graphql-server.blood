@@ -1,0 +1,63 @@
+namespace graphql_server
+
+@derive(Copy)
+struct Feed { cursor: u64 = 0, closed: u64 = 0, permitted: bool = true, available: bool = true }
+impl Producer<str> for Feed {
+    fn authorized(source: Self,ctx: str) -> bool { source.permitted && ctx == "Ada" }
+    fn open(mut source: Self,ctx: str,field: str,args: Variables) -> bool { source.available }
+    fn poll(mut source: Self) -> Delivery {
+        source.cursor += 1
+        if source.cursor == 1 { return .Next { data: string_value("bad") } }
+        if source.cursor == 2 { return .Next { data: graphql.Node { kind: .IntValue,value: "7" } } }
+        .Complete
+    }
+    fn close(mut source: Self) { source.closed += 1 }
+}
+
+test "producer probe" {
+    let feed = Feed {}
+    assert feed.open("Ada","count",Variables {})
+    assert feed.poll() is .Next { .. }
+    feed.close()
+    assert feed.closed == 1
+}
+
+test "subscription lifecycle" {
+    let .Ok(srv) = server(Config { sdl: .Some("type Query { id: ID } type Subscription { count: Int other: Int }") },Plain {}) else { assert false
+        return }
+    start(mut srv)?
+    let req = Request { query: "subscription { count }" }
+    let spy = Spy {}
+    let feed = Feed {}
+    let multiple = try subscribe(srv,Request { query: "subscription { count other }" },"Ada",mut feed,1000)
+    assert multiple.is_err()
+    feed.available = false
+    let failed = try subscribe(srv,req,"Ada",mut feed,1000)
+    assert failed.is_err() && feed.closed == 0
+    feed.available = true
+    let sub = subscribe(srv,req,"Ada",mut feed,1000)?
+    let .Next { body } = next_event(srv,mut sub,"Ada",mut feed,mut spy) else { assert false
+        return }
+    assert body.contains("errors") && body.contains("\"count\":null")
+    let next = next_event(srv,mut sub,"Ada",mut feed,mut spy)
+    assert next is .Next { body: "{\"data\":{\"count\":7}}" }
+    assert next_event(srv,mut sub,"Ada",mut feed,mut spy) is .Complete
+    assert next_event(srv,mut sub,"Ada",mut feed,mut spy) is .Closed && feed.closed == 1
+    let slow = Feed {}
+    let fast = Feed {}
+    let left = subscribe(srv,req,"Ada",mut slow,4)?
+    let right = subscribe(srv,req,"Ada",mut fast,4)?
+    assert enqueue(mut left,mut slow,"Ada","1234")
+    assert enqueue(mut right,mut fast,"Ada","1234")
+    assert dequeue(mut right,mut fast,"Ada") is .Some("1234")
+    assert !enqueue(mut left,mut slow,"Ada","5") && slow.closed == 1 && left.bytes == 0
+    assert enqueue(mut right,mut fast,"Ada","1234")
+    fast.permitted = false
+    assert dequeue(mut right,mut fast,"Ada").is_none() && fast.closed == 1
+    let draining = Feed {}
+    let last = subscribe(srv,req,"Ada",mut draining,4)?
+    stop(mut srv)
+    assert next_event(srv,mut last,"Ada",mut draining,mut spy) is .Complete
+    cancel(mut last,mut draining,"Ada")
+    assert draining.closed == 1
+}

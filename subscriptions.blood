@@ -1,0 +1,104 @@
+namespace graphql_server
+
+pub enum Delivery { Pending, Next { data: graphql.Node }, Complete, Failed }
+pub trait Producer<C> {
+    fn authorized(source: Self,ctx: C) -> bool
+    fn open(mut source: Self,ctx: C,field: str,args: Variables) -> bool
+    fn poll(mut source: Self) -> Delivery
+    fn close(mut source: Self)
+}
+
+pub struct Subscription {
+    prepared: Prepared, field: graphql.Node, vars: Variables, root: str,
+    closed: bool = false, queue: Vec<str> = [], capacity: u64, bytes: u64 = 0
+}
+
+pub enum StreamResult { Pending, Next { body: str }, Complete, Error { message: str }, Closed }
+
+pub fn subscribe<C,P: Producer<C>,H: Hooks>(srv: Server<H>,req: Request,ctx: C,mut source: P,capacity: u64) -> Subscription fails { Problem } {
+    if srv.life != .Running || !source.authorized(ctx) { fail Problem { message: "Unauthorized",code: "FORBIDDEN" } }
+    let parsed = graphql.parse_with(req.query,graphql.Options { max_bytes: srv.config.max_bytes,max_tokens: srv.config.max_tokens,max_depth: srv.config.max_depth,max_comments: srv.config.max_comments })
+    let .Ok(p) = prepare_parsed(srv.schema,move parsed,"",allow_operation) else { fail Problem { message: "Invalid subscription" } }
+    let i = p.select(srv.schema,"",req.operation)?
+    let op = p.tree.root.children[i]
+    if op.value != "subscription" || (srv.config.named_only && name(op).is_empty()) || (!srv.config.introspection && introspects(p.tree.root)) {
+        fail Problem { message: "Expected subscription" }
+    }
+    if srv.hooks.validate(op) is .Some(e) { fail e.clone() }
+    let vars = variables(srv.schema,op,req.variables)?
+    let _cost = complexity(srv.schema,p,op,vars,srv.config.limits)?
+    let .Some(root) = srv.schema.roots.lookup("subscription") else { fail Problem { message: "Missing subscription root" } }
+    let fields = Fields {}
+    gather(srv.schema,p,vars,root,op,mut fields)
+    if fields.items.len() != 1 { fail Problem { message: "Expected one active field" } }
+    let field = fields.items[0].clone()
+    let .Some(t) = srv.schema.definition(root) else { fail Problem { message: "Invalid root" } }
+    let .Some(def) = member(t,.Fields,name(field)) else { fail Problem { message: "Invalid field" } }
+    let args = inputs(srv.schema,def,field,.Arguments,op,vars,false,0)?
+    if !source.open(ctx,name(field),args) { fail Problem { message: "Cannot start event source" } }
+    Subscription { prepared: move p,field: move field,vars: move vars,root: root.clone(),capacity }
+}
+
+pub fn cancel<C,P: Producer<C>>(mut sub: Subscription,mut source: P,ctx: C) {
+    if !sub.closed { sub.closed = true
+        sub.queue.clear()
+        sub.bytes = 0
+        source.close() }
+}
+
+pub fn next_event<C,P: Producer<C>,R: Resolver<C>,H: Hooks>(srv: Server<H>,mut sub: Subscription,ctx: C,mut source: P,mut app: R) -> StreamResult {
+    if sub.closed { return .Closed }
+    if srv.life != .Running || !source.authorized(ctx) || sub.prepared.schema_source != srv.schema.source {
+        cancel(mut sub,mut source,ctx)
+        return .Complete
+    }
+    let event = source.poll()
+    if event is .Pending { return .Pending }
+    if event is .Failed { cancel(mut sub,mut source,ctx)
+        return .Error { message: "Event source failed" } }
+    let .Next { data } = move event else { cancel(mut sub,mut source,ctx)
+        return .Complete }
+    let .Some(root) = srv.schema.definition(sub.root) else { cancel(mut sub,mut source,ctx)
+        return .Complete }
+    let .Some(def) = member(root,.Fields,name(sub.field)) else { cancel(mut sub,mut source,ctx)
+        return .Complete }
+    let .Some(t) = child(def,.Type) else { cancel(mut sub,mut source,ctx)
+        return .Complete }
+    let r = Response {}
+    let scope = Scope { id: 0 }
+    let hooks = Plain {}
+    let alias = std.json.encode(response_key(sub.field))
+    let body = complete(srv.schema,sub.prepared,sub.vars,ctx,mut app,mut hooks,[],mut scope,mut r,sub.field,t,data,[alias.clone()])
+    if body == "null" && t.kind == .NonNullType {
+        if r.errors.is_empty() { report(mut r,sub.prepared,sub.field,[alias.clone()],"Non-null event is null") }
+        r.data = .Some("null")
+    } else { r.data = .Some("{$alias:$body}") }
+    for issue in mut r.errors {
+        let msg = srv.hooks.format(issue.detail)
+        issue.detail.message = move msg
+    }
+    if !source.authorized(ctx) { cancel(mut sub,mut source,ctx)
+        return .Complete }
+    .Next { body: response_json(r) }
+}
+
+pub fn enqueue<C,P: Producer<C>>(mut sub: Subscription,mut source: P,ctx: C,body: str) -> bool {
+    if sub.closed { return false }
+    if !source.authorized(ctx) || body.is_empty() || body.len() > sub.capacity-sub.bytes {
+        cancel(mut sub,mut source,ctx)
+        return false
+    }
+    sub.bytes += body.len()
+    sub.queue.push(body.clone())
+    true
+}
+
+pub fn dequeue<C,P: Producer<C>>(mut sub: Subscription,mut source: P,ctx: C) -> Option<str> {
+    if !source.authorized(ctx) { cancel(mut sub,mut source,ctx)
+        return .None }
+    if sub.closed || sub.queue.is_empty() { return .None }
+    let body = sub.queue[0].clone()
+    sub.queue = sub.queue.slice(1,sub.queue.len())
+    sub.bytes -= body.len()
+    .Some(move body)
+}

@@ -1,7 +1,18 @@
 Package {
     name: "client"
     version: "0.1.0"
+    entry: "client.main"
     deps: [
+        Dep {
+            name: "graphql"
+            source: .Git {
+                url: "https://github.com/cjanietz/graphql.blood.git"
+                rev: "95299a033f2f51950d8b1d82413a66bfbc24420e"
+            }
+            caps: []
+        }
+
+        Dep { name: "graphql_server_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "graphql_server", caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

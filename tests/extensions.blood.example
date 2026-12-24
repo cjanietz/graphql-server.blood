@@ -72,3 +72,56 @@ test "consumer lifecycle" {
     assert request(3, started, finished) == 132
     assert request(4, started, finished) == 142
 }
+
+struct Counter { count: u64 }
+struct Services { reader: Service, counter: Counter }
+
+fn field(services: Services, ctx: Context, id: u64) -> Result<u64, Failure> {
+    if id == 0 { return dispatch(services.reader, ctx) }
+    if id == 1 && ctx.allowed { return .Ok(services.counter.count) }
+    .Err(.Denied)
+}
+
+test "consumer service dispatch" {
+    let services = Services { reader: Service { value: 42 }, counter: Counter { count: 7 } }
+    let ctx = Context { allowed: true }
+    assert field(services, ctx, 0) is .Ok(42)
+    assert field(services, ctx, 1) is .Ok(7)
+    assert field(services, Context { allowed: false }, 1) is .Err(.Denied)
+}
+
+test "consumer schema bindings" {
+    let .Ok(s) = graphql_server.compile_schema("type Query { value: Int count: Int } type User { id: ID } extend type User { friends: [User!]! }") else { assert false
+        return }
+    let .Ok(a) = s.bind("Query","value") else { assert false
+        return }
+    let .Ok(b) = s.bind("Query","count") else { assert false
+        return }
+    let services = Services { reader: Service { value: 42 }, counter: Counter { count: 7 } }
+    let ctx = Context { allowed: true }
+    assert field(services,ctx,a) is .Ok(42)
+    assert field(services,ctx,b) is .Ok(7)
+    let .Err(e) = s.bind("Query","missing") else { assert false
+        return }
+    assert e.message.contains("Query.missing")
+    let .Some(user) = s.definition("User") else { assert false
+        return }
+    let .Some(f) = graphql_server.member(user,.Fields,"friends") else { assert false
+        return }
+    assert graphql_server.type_text(f) == "[User!]!"
+    assert s.names.lookup(graphql_server.type_name(f)) == s.names.lookup("User")
+}
+
+fn paired(outer: (mut RequestState) -> (), inner: (mut RequestState) -> ()) -> u64 {
+    let state = RequestState {}
+    outer(mut state)
+    inner(mut state)
+    inner(mut state)
+    outer(mut state)
+    state.trace
+}
+
+test "consumer paired hooks" {
+    assert paired(started,finished) == 1221
+    assert paired(finished,started) == 2112
+}

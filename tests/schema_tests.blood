@@ -1,0 +1,74 @@
+namespace graphql_server
+
+test "schema registry" {
+    let .Ok(s) = compile_schema("schema { query: Root } type Root { me: User } type User { id: ID! } extend type User { friends: [User!]! }") else { assert false
+        return }
+    assert s.roots.lookup("query") is .Some("Root")
+    let .Some(user) = s.definition("User") else { assert false
+        return }
+    let .Some(f) = member(user,.Fields,"friends") else { assert false
+        return }
+    assert type_text(f) == "[User!]!"
+    assert s.names.lookup(type_name(f)) == s.names.lookup("User")
+    let .Err(e) = compile_schema("type Query { id: ID }\nextend type Missing { x: Int }") else { assert false
+        return }
+    assert e.line == 2 && e.column == 1
+}
+
+test "schema type graph" {
+    let .Ok(s) = compile_schema("interface Node { id: ID } type User implements Node { id: ID! } union Result = User type Query { search(q: Filter): Result } input Filter { nested: [Filter!]! }") else { assert false
+        return }
+    assert s.possible("Node","User")
+    assert s.possible("Result","User")
+    for bad in ["scalar Query", "type Query { id: Missing }", "type Query { id: ID id: ID }", "type Query { id: ID } type Query { x: Int }", "interface Node { id: ID! } type Query implements Node { id: ID }"] {
+        assert compile_schema(bad).is_err()
+    }
+    let .Err(e) = compile_schema("type Query { id: ID } input A { b: B! } input B { a: A! }") else { assert false
+        return }
+    assert e.message.contains("cycle")
+}
+
+test "metadata" {
+    let .Ok(s) = compile_schema("directive @tag on FIELD | OBJECT enum Status { OLD @deprecated(reason: \"legacy\") NEW } type Query { status(a: ID, b: ID = null): Status }") else { assert false
+        return }
+    let .Some(status) = s.definition("Status") else { assert false
+        return }
+    let .Some(old) = member(status,.Values,"OLD") else { assert false
+        return }
+    let .Some(d) = member(old,.Directives,"deprecated") else { assert false
+        return }
+    let .Some(reason) = member(d,.Arguments,"reason") else { assert false
+        return }
+    assert reason.children[1].value == "legacy"
+    let .Some(q) = s.definition("Query") else { assert false
+        return }
+    let .Some(f) = member(q,.Fields,"status") else { assert false
+        return }
+    assert child(f.children[1],.DefaultValue).is_none()
+    let .Some(v) = child(f.children[2],.DefaultValue) else { assert false
+        return }
+    assert v.kind == .NullValue
+}
+
+fn label(key: str,n: graphql.Node,mode: Conversion) -> Result<graphql.Node,Problem> {
+    if key != "Label" { return .Err(Problem { message: "Unknown scalar" }) }
+    let prefix = match mode { .Literal => "L", .Input => "I", .Output => "O" }
+    .Ok(graphql.Node { kind: .StringValue, value: "$prefix${n.value}" })
+}
+
+test "scalar conversions" {
+    let n = graphql.Node { kind: .IntValue, value: "2147483648" }
+    assert scalar("Int",n,.Input,label).is_err()
+    let .Ok(id) = scalar("ID",n,.Input,label) else { assert false
+        return }
+    assert id.kind == .StringValue && id.value == n.value
+    assert scalar("Float",n,.Literal,label).is_ok()
+    assert scalar("Float",graphql.Node { kind: .FloatValue, value: "1e999" },.Input,label).is_err()
+    assert scalar("String",id,.Output,label).is_ok()
+    assert scalar("Boolean",graphql.Node { kind: .BooleanValue, value: "true" },.Input,label).is_ok()
+    for mode in [Conversion.Literal,Conversion.Input,Conversion.Output] {
+        let .Ok(v) = scalar("Label",n,mode,label) else { assert false
+            return }
+        assert v.value == match mode { .Literal => "L2147483648", .Input => "I2147483648", .Output => "O2147483648" }
+    }
+}

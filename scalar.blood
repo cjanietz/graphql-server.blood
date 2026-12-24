@@ -1,0 +1,33 @@
+namespace graphql_server
+
+@derive(Copy, Eq)
+pub enum Conversion { Literal, Input, Output }
+
+pub fn scalar(key: str, value: graphql.Node, mode: Conversion,
+    custom: (str, graphql.Node, Conversion) -> Result<graphql.Node, Problem>) -> Result<graphql.Node, Problem> {
+    let k = value.kind
+    let raw = value.value
+    if key == "Int" {
+        if k == .IntValue {
+            let number = try { std.num.parse_i64(raw)? } catch {
+                std.Malformed { .. } => return .Err(Problem { message: "Invalid integer" }),
+                std.Overflow { .. } => return .Err(Problem { message: "Integer overflow" })
+            }
+            if number >= -2147483648 && number <= 2147483647 { return .Ok(value.clone()) }
+        }
+    } else if key == "Float" {
+        if k == .IntValue || k == .FloatValue {
+            let number = try { std.num.parse_f64(raw)? } catch {
+                std.Malformed { .. } => return .Err(Problem { message: "Invalid float" })
+            }
+            if std.f64.is_finite(number) { return .Ok(graphql.Node { kind: .FloatValue, value: raw.clone() }) }
+        }
+    } else if key == "Boolean" {
+        if k == .BooleanValue && (raw == "true" || raw == "false") { return .Ok(value.clone()) }
+    } else if key == "String" || key == "ID" {
+        if k == .StringValue || (key == "ID" && k == .IntValue) {
+            return .Ok(graphql.Node { kind: .StringValue, value: raw.clone() })
+        }
+    } else { return custom(key,value,mode) }
+    .Err(Problem { message: "Invalid $key value" })
+}

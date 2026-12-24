@@ -1,0 +1,58 @@
+namespace graphql_server
+
+fn json_node(v: std.json.Value) -> graphql.Node {
+    match v {
+        .Null => null_value(),
+        .Bool { value } => boolean_value(value),
+        .Number { value } => graphql.Node { kind: if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { .FloatValue } else { .IntValue },value: value.text.clone() },
+        .Str { value } => string_value(value),
+        .List { items } => {
+            let list = graphql.Node { kind: .ListValue }
+            for i in 0..items.len() { list.children.push(json_node(items.get(i))) }
+            list
+        },
+        .Object { keys,values } => {
+            let obj = object_value("")
+            for i in 0..v.len() { put(mut obj,keys.get(i),json_node(values.get(i))) }
+            obj
+        }
+    }
+}
+
+pub fn json_variables(v: std.json.Value) -> Option<Variables> {
+    let vars = Variables {}
+    if v is .Null { return .Some(move vars) }
+    let .Object { keys,values } = v else { return .None }
+    for i in 0..v.len() {
+        if vars.values.contains(keys.get(i)) { return .None }
+        vars.values.insert(keys.get(i).clone(),json_node(values.get(i)))
+    }
+    .Some(move vars)
+}
+
+fn json_map(values: Map<str,str>) -> str {
+    let parts: Vec<str> = []
+    for k in values.keys_view() {
+        if values.lookup(k) is .Some(v) { parts.push("${std.json.encode(k)}:${std.json.encode(v)}") }
+    }
+    "{${std.text.join(parts,",")}}"
+}
+
+pub fn response_json(r: Response) -> str {
+    let parts: Vec<str> = []
+    if r.data is .Some(data) { parts.push("\"data\":$data") }
+    if !r.errors.is_empty() {
+        let errors: Vec<str> = []
+        for e in r.errors {
+            let msg = std.json.encode(e.detail.message)
+            let item = "{\"message\":$msg,\"locations\":[{\"line\":${e.detail.line},\"column\":${e.detail.column}}]"
+            if !e.path.is_empty() { item.push(",\"path\":[${std.text.join(e.path,",")}]") }
+            if e.extensions.len() > 0 { item.push(",\"extensions\":${json_map(e.extensions)}") }
+            item.push("}")
+            errors.push(move item)
+        }
+        parts.push("\"errors\":[${std.text.join(errors,",")}]")
+    }
+    if r.extensions.len() > 0 { parts.push("\"extensions\":${json_map(r.extensions)}") }
+    "{${std.text.join(parts,",")}}"
+}

@@ -1,0 +1,297 @@
+namespace graphql_server
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Start, Drain, Stop, Request, Source, Parse, Validate, Select, Authorize, Early, Execute, Field, Errors, Response }
+@derive(Copy, Eq)
+pub enum Life { Created, Running, Draining, Stopped }
+
+pub struct Config {
+    sdl: Option<str> = .None,
+    schema: Option<Schema> = .None,
+    plugins: Vec<str> = [],
+    introspection: bool = true,
+    named_only: bool = false,
+    cache: CacheOptions = CacheOptions {},
+    limits: Limits = Limits {},
+    max_bytes: u64 = 262144,
+    max_tokens: u64 = 10000,
+    max_comments: u64 = 1000,
+    max_depth: u64 = 64
+}
+
+pub struct Event {
+    stage: Stage,
+    closing: bool = false,
+    key: str = "",
+    request_id: u64 = 0
+}
+
+pub struct Local {
+    state: Map<str,str> = Map.new<str,str>(),
+    metadata: Option<str> = .None,
+    early: Option<Response> = .None
+}
+
+pub trait Hooks {
+    fn event(mut h: Self,plugin: str,event: Event,mut local: Local) -> Option<Problem>
+    fn now(h: Self) -> u64
+    fn cancelled(mut h: Self) -> bool
+    fn validate(h: Self,operation: graphql.Node) -> Option<Problem>
+    fn format(h: Self,e: Problem) -> str
+}
+
+@derive(Copy)
+pub struct Plain {}
+impl Hooks for Plain {
+    fn now(h: Self) -> u64 { 0 }
+    fn cancelled(mut h: Self) -> bool { false }
+    fn event(mut h: Self,plugin: str,event: Event,mut local: Local) -> Option<Problem> { .None }
+    fn validate(h: Self,operation: graphql.Node) -> Option<Problem> { .None }
+    fn format(h: Self,e: Problem) -> str { "Internal server error" }
+}
+
+pub struct Server<H: Hooks> {
+    schema: Schema,
+    stores: Stores = Stores {},
+    config: Config,
+    hooks: H,
+    life: Life = .Created,
+    active: u64 = 0,
+    serial: u64 = 0,
+    startup: Vec<Local> = []
+}
+
+pub fn server<H: Hooks>(move config: Config,move hooks: H) -> Result<Server<H>,Problem> {
+    if config.schema.is_some() == config.sdl.is_some() { return .Err(Problem { message: "Supply exactly one schema" }) }
+    let names = Set.new<str>()
+    for k in config.plugins {
+        if k.is_empty() || !names.insert(k.clone()) { return .Err(Problem { message: "Invalid plugin namespace $k" }) }
+    }
+    let schema = if config.sdl is .Some(text) {
+        match compile_schema(text) {
+            .Ok(s) => s.clone(),
+            .Err(e) => return .Err(e.clone())
+        }
+    } else {
+        let .Some(s) = config.schema else { return .Err(Problem { message: "Missing schema" }) }
+        s.clone()
+    }
+    config.schema = .None
+    .Ok(Server { schema: move schema, config: move config, hooks: move hooks })
+}
+
+fn shutdown<H: Hooks>(mut srv: Server<H>) {
+    for offset in 0..srv.startup.len() {
+        let i = srv.startup.len()-1-offset
+        let _done = srv.hooks.event(srv.config.plugins[i],Event { stage: .Stop },mut srv.startup[i])
+    }
+    srv.life = .Stopped
+}
+
+pub fn start<H: Hooks>(mut srv: Server<H>) fails { Problem } {
+    if srv.life == .Running { return }
+    if srv.life != .Created { fail Problem { message: "Cannot restart" } }
+    for i in 0..srv.config.plugins.len() {
+        let local = Local {}
+        if srv.hooks.event(srv.config.plugins[i],Event { stage: .Start },mut local) is .Some(e) {
+            shutdown(mut srv)
+            fail e.clone()
+        }
+        srv.startup.push(move local)
+    }
+    srv.life = .Running
+}
+
+pub fn stop<H: Hooks>(mut srv: Server<H>) {
+    if srv.life == .Stopped || srv.life == .Draining { return }
+    srv.life = .Draining
+    for i in 0..srv.startup.len() {
+        let _done = srv.hooks.event(srv.config.plugins[i],Event { stage: .Drain },mut srv.startup[i])
+    }
+    if srv.active == 0 { shutdown(mut srv) }
+}
+
+@derive(Copy)
+pub struct Span { stage: Stage, started: u64, duration: u64 }
+struct Scope { trace: bool = false, spans: Vec<Span> = [], times: Map<str,u64> = Map.new<str,u64>(), locals: Vec<Local> = [], id: u64 }
+
+fn leave<H: Hooks>(mut hooks: H,keys: Vec<str>,mut scope: Scope,stage: Stage,key: str,count: u64) {
+    if scope.trace && scope.times.lookup("$stage") is .Some(t) {
+        let end = hooks.now()
+        scope.spans.push(Span { stage,started: t,duration: std.num.max(t,end)-t })
+    }
+    for offset in 0..count {
+        let i = count-1-offset
+        let _closed = hooks.event(keys[i],Event { stage, closing: true,key: key.clone(),request_id: scope.id },mut scope.locals[i])
+    }
+}
+
+fn enter<H: Hooks>(mut hooks: H,keys: Vec<str>,mut scope: Scope,stage: Stage,key: str) fails { Problem } {
+    if scope.trace { scope.times.insert("$stage",hooks.now()) }
+    if stage != .Response && stage != .Errors && hooks.cancelled() { fail limit_error() }
+    for i in 0..keys.len() {
+        let event = Event { stage,key: key.clone(),request_id: scope.id }
+        if hooks.event(keys[i],event,mut scope.locals[i]) is .Some(e) {
+            leave(mut hooks,keys,mut scope,stage,key,i)
+            fail e.clone()
+        }
+    }
+}
+
+pub struct Request { partition: str = "", vary: str = "", now: u64 = 0, query: str, operation: str = "", variables: Variables = Variables {}, query_only: bool = false, extensions: Variables = Variables {} }
+
+fn introspects(n: graphql.Node) -> bool {
+    if n.kind == .Field && (name(n) == "__schema" || name(n) == "__type") { return true }
+    for c in n.children { if introspects(c) { return true } }
+    false
+}
+
+fn begin<H: Hooks>(mut srv: Server<H>) -> Scope fails { Problem } {
+    if srv.life != .Running { fail Problem { message: "Server is not running" } }
+    srv.active += 1
+    srv.serial += 1
+    let scope = Scope { id: srv.serial,trace: srv.config.cache.telemetry }
+    if scope.trace { srv.stores.metrics.requests += 1
+        srv.stores.metrics.in_flight += 1 }
+    for k in srv.config.plugins { scope.locals.push(Local {}) }
+    scope
+}
+
+fn finish<H: Hooks>(mut srv: Server<H>) {
+    srv.active -= 1
+    if srv.active == 0 && srv.life == .Draining { shutdown(mut srv) }
+}
+
+fn stage<H: Hooks>(mut srv: Server<H>,mut scope: Scope,kind: Stage,key: str) fails { Problem } {
+    enter(mut srv.hooks,srv.config.plugins,mut scope,kind,key)?
+    leave(mut srv.hooks,srv.config.plugins,mut scope,kind,key,srv.config.plugins.len())
+}
+
+fn pipeline<C,R: Resolver<C>,H: Hooks>(mut srv: Server<H>,req: Request,ctx: C,mut app: R,mut scope: Scope) -> Response fails { Problem } {
+    stage(mut srv,mut scope,.Source,req.operation)?
+    let identifier = try persisted_id(req)
+    let .Ok(id) = identifier else { return coded(Problem { message: "PersistedQueryNotSupported" },"PERSISTED_QUERY_NOT_SUPPORTED") }
+    let resolved = try source_for(srv,req,id)
+    if resolved is .Err(e) {
+        let code = match e.message { "PersistedQueryNotFound" => "PERSISTED_QUERY_NOT_FOUND","PersistedQueryNotSupported" => "PERSISTED_QUERY_NOT_SUPPORTED", _ => "BAD_USER_INPUT" }
+        return coded(e,code)
+    }
+    let .Ok(source) = move resolved else { fail limit_error() }
+    let options = srv.config.cache
+    let doc = if options.documents > 0 || options.responses > 0 { doc_key(srv,source) } else { "" }
+    let ready = document(mut srv,source,req.operation,doc,mut scope)?
+    if ready is .Err(err) { return coded(err,if err.code.is_empty() { "GRAPHQL_VALIDATION_FAILED" } else { err.code.clone() }) }
+    let .Ok(p) = move ready else { fail Problem { message: "Preparation failed" } }
+    if !srv.config.introspection && introspects(p.tree.root) { return request_error(Problem { message: "Introspection disabled" }) }
+    for n in p.tree.root.children {
+        if n.kind != .OperationDefinition { continue }
+        if srv.config.named_only && name(n).is_empty() { return request_error(Problem { message: "Expected named operation" }) }
+        if srv.hooks.validate(n) is .Some(e) { return request_error(e) }
+    }
+    let selected = try p.select(srv.schema,"",req.operation)
+    if selected is .Err(err) { return coded(err,"GRAPHQL_VALIDATION_FAILED") }
+    let .Ok(i) = selected else { fail Problem { message: "Selection failed" } }
+    let op = p.tree.root.children[i]
+    if req.query_only && op.value != "query" { return request_error(Problem { message: "GET requires a query" }) }
+    let coerced = try variables(srv.schema,op,req.variables)
+    if coerced is .Err(e) { return coded(e,"BAD_USER_INPUT") }
+    let .Ok(vars) = coerced else { fail limit_error() }
+    let cost = try complexity(srv.schema,p,op,vars,srv.config.limits)
+    if cost is .Err(e) { return coded(e,"OPERATION_LIMIT_EXCEEDED") }
+    stage(mut srv,mut scope,.Select,name(op))?
+    stage(mut srv,mut scope,.Authorize,name(op))?
+    if !id.is_empty() && !options.registered_only { save(mut srv.stores.persisted,id,source.clone(),options.persisted) }
+    let eligible = op.value == "query" && options.responses > 0 && options.ttl > 0 && !req.partition.is_empty()
+    let key = if eligible { cache_key(req,doc) } else { "" }
+    stage(mut srv,mut scope,.Early,name(op))?
+    for local in scope.locals { if local.early is .Some(r) { return r.clone() } }
+    if eligible && cached_data(srv.stores,key,req.now,options.ttl) is .Some(data) {
+        srv.stores.metrics.responses += 1
+        return Response { data: .Some(data.clone()) }
+    }
+    enter(mut srv.hooks,srv.config.plugins,mut scope,.Execute,name(op))?
+    let response = observed(srv.schema,p,"",req.operation,req.variables,ctx,mut app,mut srv.hooks,srv.config.plugins,mut scope)
+    leave(mut srv.hooks,srv.config.plugins,mut scope,.Execute,name(op),srv.config.plugins.len())
+    if op.value == "mutation" { srv.stores.responses = Map.new<str,Cached>() }
+    if eligible && response.errors.is_empty() && response.data is .Some(data) {
+        save(mut srv.stores.responses,key,Cached { data: data.clone(),created: req.now },options.responses)
+    }
+    response
+}
+
+pub fn execute_operation<C,R: Resolver<C>,H: Hooks>(mut srv: Server<H>,req: Request,ctx: C,mut app: R) -> Response {
+    let started = try begin(mut srv)
+    let .Ok(scope) = move started else { return request_error(Problem { message: "Server unavailable" }) }
+    let opened = try enter(mut srv.hooks,srv.config.plugins,mut scope,.Request,req.operation)
+    let r = if opened is .Err(e) { safe_failure(srv.hooks,e) } else {
+        let result = try pipeline(mut srv,req,ctx,mut app,mut scope)
+        let response = match move result {
+            .Ok(x) => x,
+            .Err(e) => safe_failure(srv.hooks,e)
+        }
+        if !response.errors.is_empty() {
+            let _errors = try stage(mut srv,mut scope,.Errors,req.operation)
+            for i in 0..response.errors.len() {
+                if !response.errors[i].path.is_empty() {
+                    let detail = response.errors[i].detail
+                    let code = public_code(detail.code)
+                    let msg = if code == "INTERNAL_SERVER_ERROR" { srv.hooks.format(detail) } else { detail.message.clone() }
+                    response.errors[i].extensions.insert("code",code.clone())
+                    response.errors[i].detail.message = move msg
+                }
+            }
+        }
+        let _final = try stage(mut srv,mut scope,.Response,req.operation)
+        leave(mut srv.hooks,srv.config.plugins,mut scope,.Request,req.operation,srv.config.plugins.len())
+        response
+    }
+    for i in 0..scope.locals.len() {
+        if scope.locals[i].metadata is .Some(v) { r.extensions.insert(srv.config.plugins[i].clone(),v.clone()) }
+    }
+    while r.errors.len() > std.num.max(1u64,srv.config.limits.errors) { let _discard = try r.errors.pop() }
+    if scope.trace {
+        srv.stores.metrics.in_flight -= 1
+        if !r.errors.is_empty() { srv.stores.metrics.failures += 1 }
+        for span in scope.spans {
+            let label = "${span.stage}"
+            let prior = srv.stores.metrics.elapsed.lookup(label) ?? 0
+            srv.stores.metrics.elapsed.insert(label.clone(),prior.wrapping_add(span.duration))
+        }
+        srv.stores.last_trace = move scope.spans
+    }
+    finish(mut srv)
+    r
+}
+
+fn public_code(code: str) -> str {
+    match code {
+        "BAD_USER_INPUT" | "FORBIDDEN" | "UNAUTHENTICATED" | "OPERATION_LIMIT_EXCEEDED" => code.clone(),
+        _ => "INTERNAL_SERVER_ERROR"
+    }
+}
+
+fn safe_failure<H: Hooks>(hooks: H,e: Problem) -> Response {
+    let code = public_code(e.code)
+    if code == "INTERNAL_SERVER_ERROR" { return coded(Problem { message: hooks.format(e) },code) }
+    coded(e,code)
+}
+
+
+fn document<H: Hooks>(mut srv: Server<H>,source: str,operation: str,key: str,mut scope: Scope) -> Result<Prepared,Problem> fails { Problem } {
+    if srv.config.cache.documents > 0 {
+        if srv.stores.documents.lookup(key) is .Some(p) {
+            srv.stores.metrics.hits += 1
+            return .Ok(p.clone())
+        }
+        srv.stores.metrics.misses += 1
+    }
+    enter(mut srv.hooks,srv.config.plugins,mut scope,.Parse,operation)?
+    let parsed = graphql.parse_with(source,graphql.Options { max_bytes: srv.config.max_bytes,max_tokens: srv.config.max_tokens,max_depth: srv.config.max_depth,max_comments: srv.config.max_comments })
+    leave(mut srv.hooks,srv.config.plugins,mut scope,.Parse,operation,srv.config.plugins.len())
+    if parsed is .Err(err) { return .Err(Problem { message: err.message.clone(),line: err.position.line,column: err.position.column,code: if err.kind == .Limit { "OPERATION_LIMIT_EXCEEDED" } else { "GRAPHQL_PARSE_FAILED" } }) }
+    enter(mut srv.hooks,srv.config.plugins,mut scope,.Validate,operation)?
+    let ready = prepare_parsed(srv.schema,move parsed,"",allow_operation)
+    leave(mut srv.hooks,srv.config.plugins,mut scope,.Validate,operation,srv.config.plugins.len())
+    if srv.config.cache.documents > 0 && ready is .Ok(p) { save(mut srv.stores.documents,key,p.clone(),srv.config.cache.documents) }
+    ready
+}

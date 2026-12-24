@@ -1,0 +1,183 @@
+namespace graphql_server
+
+pub struct Issue { detail: Problem, path: Vec<str> = [], extensions: Map<str,str> = Map.new<str,str>() }
+pub struct Response { data: Option<str> = .None, errors: Vec<Issue> = [], extensions: Map<str,str> = Map.new<str,str>() }
+
+pub trait Resolver<C> {
+    fn resolve(mut service: Self,ctx: C,id: u64,key: str,parent: graphql.Node,args: Variables) -> Result<Option<graphql.Node>,Problem>
+}
+
+pub fn null_value() -> graphql.Node { graphql.Node { kind: .NullValue } }
+pub fn string_value(x: str) -> graphql.Node { graphql.Node { kind: .StringValue,value: x.clone() } }
+pub fn object_value(t: str) -> graphql.Node { graphql.Node { kind: .ObjectValue,value: t.clone() } }
+pub fn put(mut obj: graphql.Node,k: str,move x: graphql.Node) {
+    let f = graphql.Node { kind: .ObjectField,role: .Fields }
+    f.children.push(graphql.Node { kind: .Name,role: .Name,value: k.clone() })
+    x.role = .Value
+    f.children.push(move x)
+    obj.children.push(move f)
+}
+
+fn property(obj: graphql.Node,k: str) -> graphql.Node {
+    if member(obj,.Fields,k) is .Some(f) && child(f,.Value) is .Some(v) { return v.to_owned() }
+    null_value()
+}
+
+fn visible(n: graphql.Node,vars: Variables) -> bool {
+    for d in n.children {
+        if d.role != .Directives { continue }
+        let k = name(d)
+        if k != "skip" && k != "include" { continue }
+        let .Some(a) = member(d,.Arguments,"if") else { return false }
+        let .Some(v) = child(a,.Value) else { return false }
+        let yes = if v.kind == .Variable {
+            if vars.values.get_view(name(v)) is .Some(x) { x.value == "true" } else { false }
+        } else { v.value == "true" }
+        if yes == (k == "skip") { return false }
+    }
+    true
+}
+
+struct Fields { items: Vec<graphql.Node> = [], by_key: Map<str,u64> = Map.new<str,u64>(), visited: Set<str> = Set.new<str>() }
+
+fn gather(s: Schema,p: Prepared,vars: Variables,kind: str,n: graphql.Node,mut fields: Fields) {
+    if child(n,.TypeCondition) is .Some(t) && !s.possible(name(t),kind) { return }
+    let .Some(set) = child(n,.SelectionSet) else { return }
+    for f in set.children {
+        if !visible(f,vars) { continue }
+        if f.kind == .FragmentSpread {
+            if fields.visited.insert(name(f)) && p.fragments.lookup(name(f)) is .Some(i) {
+                gather(s,p,vars,kind,p.tree.root.children[i],mut fields)
+            }
+        } else if f.kind == .InlineFragment {
+            gather(s,p,vars,kind,f,mut fields)
+        } else {
+            let key = response_key(f)
+            if fields.by_key.lookup(key) is .Some(i) {
+                if child(f,.SelectionSet) is .Some(more) {
+                    for j in 0..fields.items[i].children.len() {
+                        if fields.items[i].children[j].role == .SelectionSet {
+                            for sub in more.children { fields.items[i].children[j].children.push(sub.clone()) }
+                        }
+                    }
+                }
+            } else {
+                fields.by_key.insert(key.clone(),fields.items.len())
+                fields.items.push(f.clone())
+            }
+        }
+    }
+}
+
+fn report(mut r: Response,p: Prepared,f: graphql.Node,path: Vec<str>,message: str) {
+    r.errors.push(Issue { detail: problem(p.tree.source,f,message),path: path.clone() })
+}
+
+fn complete<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,vars: Variables,ctx: C,mut app: R,mut hooks: H,keys: Vec<str>,mut scope: Scope,mut r: Response,
+    f: graphql.Node,t: graphql.Node,v: graphql.Node,path: Vec<str>) -> str {
+    if t.kind == .NonNullType { return complete(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,f,t.children[0],v,path) }
+    if v.kind == .NullValue { return "null" }
+    if t.kind == .ListType && v.kind == .ListValue {
+        let items: Vec<str> = []
+        let inner = t.children[0]
+        for i in 0..v.children.len() {
+            let next = path.clone()
+            next.push("$i")
+            let before = r.errors.len()
+            let data = complete(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,f,inner,v.children[i],next)
+            if data == "null" && inner.kind == .NonNullType {
+                if before == r.errors.len() { report(mut r,p,f,next,"Non-null item is null") }
+                return "null"
+            }
+            items.push(move data)
+        }
+        return "[${std.text.join(items,",")}]"
+    }
+    let key = name(t)
+    if s.definition(key) is .Some(d) {
+        if d.kind == .ScalarTypeDefinition {
+            if scalar(key,v,.Output,no_custom) is .Ok(x) {
+                if x.kind == .StringValue { return std.json.encode(x.value) }
+                return x.value.clone()
+            }
+        } else if d.kind == .EnumTypeDefinition && member(d,.Values,v.value).is_some() {
+            return std.json.encode(v.value)
+        } else if composite(d.kind) && v.kind == .ObjectValue {
+            let actual = if v.value.is_empty() { key.clone() } else { v.value.clone() }
+            if s.possible(key,actual) { return run_set(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,f,actual,v,path) }
+        }
+    }
+    report(mut r,p,f,path,"Invalid result for $key")
+    "null"
+}
+
+fn run_set<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,vars: Variables,ctx: C,mut app: R,mut hooks: H,keys: Vec<str>,mut scope: Scope,mut r: Response,
+    n: graphql.Node,kind: str,parent: graphql.Node,path: Vec<str>) -> str {
+    let fields = Fields {}
+    gather(s,p,vars,kind,n,mut fields)
+    let parts: Vec<str> = []
+    let .Some(t) = s.definition(kind) else { return "null" }
+    for f in fields.items {
+        let key = name(f)
+        let alias = response_key(f)
+        let next = path.clone()
+        next.push(std.json.encode(alias))
+        let prefix = "${std.json.encode(alias)}:"
+        if key == "__typename" { parts.push("$prefix${std.json.encode(kind)}")
+            continue }
+        let .Some(def) = lookup_field(s,t,key) else { continue }
+        let .Some(out) = child(def,.Type) else { continue }
+        let before = r.errors.len()
+        let args = try inputs(s,def,f,.Arguments,n,vars,false,0)
+        let value = if args is .Ok(meta_args) && (kind.starts_with("__") || key.starts_with("__")) { resolve_meta(s,parent,key,meta_args) } else if args is .Ok(a) && s.bind(kind,key) is .Ok(id) {
+            let opened = try enter(mut hooks,keys,mut scope,.Field,key)
+            let result = if opened is .Err(err) { Result<Option<graphql.Node>,Problem>.Err(err.clone()) } else {
+                let output = app.resolve(ctx,id,key,parent,a)
+                leave(mut hooks,keys,mut scope,.Field,key,keys.len())
+                output
+            }
+            match result {
+                .Ok(.Some(x)) => x.clone(),
+                .Ok(.None) => property(parent,key),
+                .Err(e) => { report(mut r,p,f,next,e.message)
+                    let last = r.errors.len()-1
+                    r.errors[last].detail.code = e.code.clone()
+                    null_value() }
+            }
+        } else { report(mut r,p,f,next,"Invalid arguments")
+            null_value() }
+        let data = complete(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,f,out,value,next)
+        if data == "null" && out.kind == .NonNullType {
+            if before == r.errors.len() { report(mut r,p,f,next,"Non-null field is null") }
+            return "null"
+        }
+        parts.push("$prefix$data")
+    }
+    "{${std.text.join(parts,",")}}"
+}
+
+pub fn request_error(e: Problem) -> Response {
+    Response { errors: [Issue { detail: e.clone() }] }
+}
+
+pub fn execute<C,R: Resolver<C>>(s: Schema,p: Prepared,policy: str,key: str,raw: Variables,ctx: C,mut app: R) -> Response {
+    let hooks = Plain {}
+    let scope = Scope { id: 0 }
+    observed(s,p,policy,key,raw,ctx,mut app,mut hooks,[],mut scope)
+}
+
+fn observed<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,policy: str,key: str,raw: Variables,ctx: C,mut app: R,mut hooks: H,keys: Vec<str>,mut scope: Scope) -> Response {
+    let selection = try p.select(s,policy,key)
+    if selection is .Err(e) { return request_error(e) }
+    let .Ok(i) = selection else { return Response {} }
+    let op = p.tree.root.children[i]
+    if op.value == "subscription" { return request_error(Problem { message: "Streaming required" }) }
+    let result = try variables(s,op,raw)
+    if result is .Err(e) { return request_error(e) }
+    let .Ok(vars) = result else { return Response {} }
+    let .Some(root) = s.roots.lookup(op.value) else { return Response {} }
+    let r = Response {}
+    let data = run_set(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,op,root,object_value(root),[])
+    r.data = .Some(move data)
+    r
+}

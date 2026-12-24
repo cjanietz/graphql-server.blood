@@ -6,8 +6,11 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 mkdir "$dir/graphql_server" "$dir/client"
 cp ./*.blood "$dir/graphql_server/"
+mkdir "$dir/graphql_server_http"
+cp http/*.blood "$dir/graphql_server_http/"
 cp tests/http/package.blood.example "$dir/client/package.blood"
 cp tests/http/handler.blood.example "$dir/client/handler.blood"
+cp tests/http/stream.blood.example "$dir/client/stream_tests.blood"
 cp tests/http/workspace.blood.example "$dir/workspace.blood"
 cd "$dir"
 case "${1:-test}" in
@@ -27,7 +30,9 @@ case "${1:-test}" in
         blood check
         blood test -k 'consumer http' >results || { cat results; exit 1; }
         cat results
-        grep -q 'passed=1 ' results
+        grep -q 'passed=4 ' results
+        blood build client.main -o "$dir/server"
+        python3 "$root/tests/http/loopback.py" "$dir/server"
         ;;
     *) exit 2 ;;
 esac

@@ -1,0 +1,207 @@
+namespace graphql_server
+
+pub struct Prepared {
+    tree: graphql.Tree,
+    schema_source: str,
+    policy: str,
+    fragments: Map<str,u64> = Map.new<str,u64>()
+}
+
+pub fn Prepared.select(p: Prepared,s: Schema,policy: str,key: str) -> u64 fails { Problem } {
+    if p.schema_source != s.source || policy != p.policy { fail Problem { message: "Revalidation required" } }
+    let id = p.tree.root.children.len()
+    for i in 0..p.tree.root.children.len() {
+        let n = p.tree.root.children[i]
+        if n.kind != .OperationDefinition || (!key.is_empty() && name(n) != key) { continue }
+        if id != p.tree.root.children.len() { fail Problem { message: "Operation name required" } }
+        id = i
+    }
+    if id == p.tree.root.children.len() { fail Problem { message: "Unknown operation $key" } }
+    id
+}
+
+fn response_key(f: graphql.Node) -> str {
+    if child(f,.Alias) is .Some(a) { return a.value.clone() }
+    name(f)
+}
+
+fn composite(k: graphql.Kind) -> bool {
+    k == .ObjectTypeDefinition || k == .InterfaceTypeDefinition || k == .UnionTypeDefinition
+}
+
+fn overlaps(s: Schema,a: str,b: str) -> bool {
+    let .Some(t) = s.definition(b) else { return false }
+    if !composite(t.kind) { return false }
+    if a == b { return true }
+    for n in s.definitions {
+        if n.kind == .ObjectTypeDefinition && s.possible(a,name(n)) && s.possible(b,name(n)) { return true }
+    }
+    false
+}
+
+struct Walk {
+    active: Set<str> = Set.new<str>(),
+    used: Set<str> = Set.new<str>(),
+    vars: Set<str> = Set.new<str>(),
+    remaining: u64 = 100000
+}
+
+fn collect_vars(mut w: Walk,n: graphql.Node) {
+    if n.kind == .Variable { let _added = w.vars.insert(name(n)) }
+    for x in n.children { collect_vars(mut w,x) }
+}
+
+fn directives(s: Schema,p: Prepared,op: graphql.Node,n: graphql.Node,mut w: Walk) fails { Problem } {
+    let seen = Set.new<str>()
+    for d in n.children {
+        if d.role != .Directives { continue }
+        let k = name(d)
+        let first = seen.insert(k.clone())
+        collect_vars(mut w,d)
+        if k == "skip" || k == "include" {
+            if !first || (n.kind != .Field && n.kind != .InlineFragment && n.kind != .FragmentSpread) || d.children.len() != 2 {
+                fail problem(p.tree.source,d,"Invalid directive @$k")
+            }
+            let .Some(a) = member(d,.Arguments,"if") else { fail problem(p.tree.source,d,"Expected if") }
+            let .Some(v) = child(a,.Value) else { fail problem(p.tree.source,d,"Expected condition") }
+            let .Ok(t) = graphql.parse_type("Boolean!") else { fail Problem { message: "Boolean type" } }
+            let _ok = coerce(s,t.root,v,op,Variables {},true,false,0)?
+        } else {
+            let .Some(def) = s.definition("@$k") else { fail problem(p.tree.source,d,"Unknown directive @$k") }
+            if !first && !def.repeatable { fail problem(p.tree.source,d,"Duplicate directive @$k") }
+            let location = match n.kind {
+                .Field => "FIELD", .FragmentSpread => "FRAGMENT_SPREAD", .FragmentDefinition => "FRAGMENT_DEFINITION",
+                .InlineFragment => "INLINE_FRAGMENT", .VariableDefinition => "VARIABLE_DEFINITION",
+                _ => if n.value == "mutation" { "MUTATION" } else if n.value == "subscription" { "SUBSCRIPTION" } else { "QUERY" }
+            }
+            let ok = false
+            for loc in def.children { if loc.role == .Locations && loc.value == location { ok = true } }
+            if !ok { fail problem(p.tree.source,d,"Invalid location for @$k") }
+            let _inputs = inputs(s,def,d,.Arguments,op,Variables {},true,0)?
+        }
+    }
+}
+
+fn canonical(n: graphql.Node) -> str {
+    let parts: Vec<str> = []
+    for c in n.children { parts.push(canonical(c)) }
+    if n.kind == .ObjectValue { parts.sort() }
+    "${n.kind}:${n.value.len()}:${n.value}(${std.text.join(parts,",")})"
+}
+
+fn validate_set(s: Schema,p: Prepared,op: graphql.Node,n: graphql.Node,parent: str,mut w: Walk,mut keys: Map<str,str>,depth: u64) fails { Problem } {
+    if depth > 128 { fail problem(p.tree.source,n,"Selection depth exceeded") }
+    let .Some(t) = s.definition(parent) else { fail problem(p.tree.source,n,"Unknown parent") }
+    let .Some(set) = child(n,.SelectionSet) else { fail problem(p.tree.source,n,"Missing selection") }
+    for f in set.children {
+        if w.remaining == 0 { fail problem(p.tree.source,f,"Validation budget exceeded") }
+        w.remaining -= 1
+        directives(s,p,op,f,mut w)?
+        let k = name(f)
+        if f.kind == .FragmentSpread {
+            let .Some(i) = p.fragments.lookup(k) else { fail problem(p.tree.source,f,"Unknown fragment $k") }
+            if !w.active.insert(k.clone()) { fail problem(p.tree.source,f,"Fragment cycle $k") }
+            let _used = w.used.insert(k.clone())
+            let frag = p.tree.root.children[i]
+            let .Some(cond) = child(frag,.TypeCondition) else { fail problem(p.tree.source,f,"Missing type condition") }
+            if !overlaps(s,parent,name(cond)) { fail problem(p.tree.source,f,"Impossible fragment") }
+            directives(s,p,op,frag,mut w)?
+            validate_set(s,p,op,frag,name(cond),mut w,mut keys,depth+1)?
+            let _removed = w.active.remove(k)
+            continue
+        }
+        if f.kind == .InlineFragment {
+            let .Some(cond) = child(f,.TypeCondition) else {
+                validate_set(s,p,op,f,parent,mut w,mut keys,depth+1)?
+                continue
+            }
+            let target = name(cond)
+            if !overlaps(s,parent,target) { fail problem(p.tree.source,f,"Impossible fragment") }
+            validate_set(s,p,op,f,target,mut w,mut keys,depth+1)?
+            continue
+        }
+        let alias = response_key(f)
+        let args: Vec<str> = []
+        for a in f.children {
+            if a.role == .Arguments {
+                collect_vars(mut w,a)
+                args.push(canonical(a))
+            }
+        }
+        args.sort()
+        let sig = "$k(${std.text.join(args,",")})"
+        if keys.lookup(alias) is .Some(other) && other != sig { fail problem(p.tree.source,f,"Conflicting fields $alias") }
+        keys.insert(alias.clone(),sig.clone())
+        if k == "__typename" {
+            if child(f,.SelectionSet).is_some() || !args.is_empty() { fail problem(p.tree.source,f,"Invalid __typename") }
+            continue
+        }
+        let .Some(def) = lookup_field(s,t,k) else { fail problem(p.tree.source,f,"Unknown field $parent.$k") }
+        let _args = inputs(s,def,f,.Arguments,op,Variables {},true,0)?
+        let .Some(out) = s.definition(type_name(def)) else { fail problem(p.tree.source,f,"Unknown output") }
+        if composite(out.kind) {
+            let nested = Map.new<str,str>()
+            validate_set(s,p,op,f,name(out),mut w,mut nested,depth+1)?
+        } else if child(f,.SelectionSet).is_some() { fail problem(p.tree.source,f,"Leaf selection") }
+    }
+}
+
+fn validate_document(s: Schema,p: Prepared) fails { Problem } {
+    let used = Set.new<str>()
+    let ops = Set.new<str>()
+    for op in p.tree.root.children {
+        if op.kind == .FragmentDefinition { continue }
+        if op.kind != .OperationDefinition || !ops.insert(name(op)) { fail problem(p.tree.source,op,"Expected unique operations") }
+        let .Some(root) = s.roots.lookup(op.value) else { fail problem(p.tree.source,op,"Unsupported operation") }
+        let w = Walk {}
+        let vars = Set.new<str>()
+        for d in op.children {
+            if d.role != .VariableDefinitions { continue }
+            let .Some(v) = child(d,.Variable) else { fail problem(p.tree.source,d,"Missing variable") }
+            if !vars.insert(name(v)) || !valid_ref(s,d,true) { fail problem(p.tree.source,d,"Invalid variable") }
+            directives(s,p,op,d,mut w)?
+            if child(d,.DefaultValue) is .Some(x) {
+                let .Some(t) = child(d,.Type) else { fail problem(p.tree.source,d,"Missing type") }
+                let _value = coerce(s,t,x,op,Variables {},true,false,0)?
+            }
+        }
+        directives(s,p,op,op,mut w)?
+        let keys = Map.new<str,str>()
+        validate_set(s,p,op,op,root,mut w,mut keys,0)?
+        if op.value == "subscription" && (keys.len() != 1 || keys.contains("__typename")) { fail problem(p.tree.source,op,"Expected one subscription field") }
+        for k in vars.items_view() { if !w.vars.contains(k) { fail problem(p.tree.source,op,"Unused variable $k") } }
+        for k in w.used.items_view() { let _seen = used.insert(k.clone()) }
+    }
+    if ops.len() == 0 || (ops.len() > 1 && ops.contains("")) { fail Problem { message: "Expected named operations" } }
+    if used.len() != p.fragments.len() { fail Problem { message: "Unused fragment" } }
+}
+
+pub fn allow_operation(n: graphql.Node) -> Option<Problem> { .None }
+
+pub fn prepare_with(s: Schema,text: str,policy: str,rule: (graphql.Node) -> Option<Problem>) -> Result<Prepared,Problem> {
+    let parsed = graphql.parse_with(text,graphql.Options { max_bytes: 262144,max_tokens: 10000,max_comments: 1000 })
+    prepare_parsed(s,move parsed,policy,rule)
+}
+
+fn prepare_parsed(s: Schema,move parsed: Result<graphql.Tree,graphql.Diagnostic>,policy: str,rule: (graphql.Node) -> Option<Problem>) -> Result<Prepared,Problem> {
+    if parsed is .Err(e) { return .Err(Problem { message: e.message.clone(),line: e.position.line,column: e.position.column }) }
+    let .Ok(tree) = move parsed else { return .Err(Problem { message: "Syntax error" }) }
+    let p = Prepared { tree: move tree, schema_source: s.source.clone(), policy: policy.clone() }
+    for i in 0..p.tree.root.children.len() {
+        let n = p.tree.root.children[i]
+        if n.kind == .FragmentDefinition {
+            if p.fragments.contains(name(n)) { return .Err(problem(p.tree.source,n,"Duplicate fragment")) }
+            p.fragments.insert(name(n),i)
+        }
+    }
+    let checked = try validate_document(s,p)
+    if checked is .Err(e) { return .Err(e.clone()) }
+    for n in p.tree.root.children {
+        if n.kind == .OperationDefinition && rule(n) is .Some(e) { return .Err(e.clone()) }
+    }
+    .Ok(move p)
+}
+
+pub fn prepare(s: Schema,text: str) -> Result<Prepared,Problem> {
+    prepare_with(s,text,"",allow_operation)
+}

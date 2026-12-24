@@ -1,0 +1,65 @@
+namespace graphql_server
+
+fn named_only(n: graphql.Node) -> Option<Problem> {
+    if name(n).is_empty() { return .Some(Problem { message: "Name required" }) }
+    .None
+}
+
+test "selection and policy" {
+    let .Ok(s) = compile_schema("type Query { id: ID }") else { assert false
+        return }
+    let .Err(e) = prepare_with(s,"{\n  nope\n}","open",allow_operation) else { assert false
+        return }
+    assert e.line == 2 && e.column == 3 && e.message.contains("Unknown field")
+    let .Err(policy) = prepare_with(s,"{ id }","named",named_only) else { assert false
+        return }
+    assert policy.message == "Name required"
+    let .Ok(p) = prepare(s,"query A { id } query B { id }") else { assert false
+        return }
+    assert p.select(s,"","B")? == 1
+    let missing = try p.select(s,"","")
+    let unknown = try p.select(s,"","C")
+    let changed = try p.select(s,"named","B")
+    assert missing.is_err() && unknown.is_err() && changed.is_err()
+    let .Ok(other) = compile_schema("type Query { name: ID }") else { assert false
+        return }
+    let stale = try p.select(other,"","A")
+    assert stale.is_err()
+    let .Err(cycle) = prepare(s,"query A { id } query B { ...F }\nfragment F on Query { ...F }") else { assert false
+        return }
+    assert cycle.line == 2 && cycle.message.contains("cycle")
+}
+
+test "coercion and reuse" {
+    let .Ok(s) = compile_schema("input Choice @oneOf { a: Int b: Int } enum Color { RED BLUE } type Query { id(x: ID = 7, list: [Int!], color: Color, choice: Choice): ID }") else { assert false
+        return }
+    let .Ok(p) = prepare(s,"query A($$x: ID! = 4) { id(x: $$x) }") else { assert false
+        return }
+    let op = p.tree.root.children[0]
+    for id in ["42","43"] {
+        let supplied = Variables {}
+        supplied.values.insert("x",graphql.Node { kind: .IntValue, value: id.clone() })
+        let out = variables(s,op,supplied)?
+        let .Some(v) = out.values.get_view("x") else { assert false
+            return }
+        assert v.value == id && v.kind == .StringValue
+    }
+    let supplied = Variables {}
+    supplied.values.insert("x",graphql.Node { kind: .NullValue })
+    let bad = try variables(s,op,supplied)
+    assert bad.is_err()
+    assert prepare(s,"{ id(choice:{a:1,b:2}) }").is_err()
+    assert prepare(s,"{ id(choice:{a:null}) }").is_err()
+    assert prepare(s,"{ id(color:GREEN) }").is_err()
+    let .Ok(q) = prepare(s,"{ id(list:1,color:RED,choice:{a:2}) }") else { assert false
+        return }
+    let .Some(root) = s.definition("Query") else { assert false
+        return }
+    let .Some(def) = member(root,.Fields,"id") else { assert false
+        return }
+    let f = q.tree.root.children[0].children[0].children[0]
+    let out = inputs(s,def,f,.Arguments,op,Variables {},false,0)?
+    let .Some(x) = out.values.get_view("x") else { assert false
+        return }
+    assert x.value == "7"
+}

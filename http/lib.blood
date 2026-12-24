@@ -1,0 +1,144 @@
+namespace graphql_server_http
+
+pub struct Options { path: str = "/graphql", max_body: u64 = 1048576, csrf: bool = true, preflight_header: str = "apollo-require-preflight" }
+
+pub struct Context<C> { value: C, partition: str = "", vary: str = "", now: u64 = 0, request_id: str = "" }
+pub trait Factory<C> {
+    fn context(factory: Self,authorization: str) -> Option<Context<C>>
+}
+pub struct Handler<C: Discard,H: graphql_server.Hooks,R: graphql_server.Resolver<C>,F: Factory<C>> {
+    server: graphql_server.Server<H>, resolver: R, factory: F, options: Options = Options {}
+}
+
+fn read_span(rx: [u8],span: std.bytes.Span) -> str {
+    let a = span.off.to_u64()
+    let b = a + span.len.to_u64()
+    if b > rx.len { return "" }
+    try { std.text.from_utf8_slice(rx[a..b])? } catch { std.Malformed { .. } => "" }
+}
+
+fn header(rx: [u8],h: http.RequestHead,k: str) -> str {
+    try { read_span(rx,http.header(rx,h,k)?) } catch { std.NotFound { .. } => "" }
+}
+
+pub fn matches(options: Options,h: http.RequestHead,rx: [u8]) -> bool {
+    read_span(rx,h.target).split("?")[0] == options.path
+}
+
+fn write(mut tx: std.bytes.Bytes,status: u64,mime: str,body: str,close: bool,id: str) {
+    tx.push_str("HTTP/1.1 $status ${if status == 200 { "OK" } else { "Error" }}\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\nVary: Accept\r\n")
+    if status == 405 { tx.push_str("Allow: POST\r\n") }
+    if !id.is_empty() && !id.contains("\r") && !id.contains("\n") { tx.push_str("X-Request-Id: $id\r\n") }
+    if close { tx.push_str("Connection: close\r\n") }
+    tx.push_str("\r\n")
+    tx.push_str(body)
+}
+
+fn refuse(mut tx: std.bytes.Bytes,status: u64) -> bool {
+    let code = if status == 401 { "UNAUTHENTICATED" } else if status == 413 { "OPERATION_LIMIT_EXCEEDED" } else { "BAD_USER_INPUT" }
+    write(mut tx,status,"application/json","{\"errors\":[{\"message\":\"Request rejected\",\"extensions\":{\"code\":\"$code\"}}]}",true,"")
+    false
+}
+
+fn negotiate(accept: str) -> str {
+    let modern = "application/graphql-response+json"
+    if accept.is_empty() { return modern }
+    let chosen = ""
+    let best = 0.0
+    for part in accept.split(",") {
+        let tokens = part.split(";")
+        let mime = tokens[0].trim()
+        let q = 1.0
+        for param in tokens {
+            let kv = param.trim().split("=")
+            if kv.len() == 2 && kv[0] == "q" { q = try { std.num.parse_f64(kv[1])? } catch { std.Malformed { .. } => 0.0 } }
+        }
+        if q <= best || q > 1.0 { continue }
+        if mime.eq_ignore_ascii_case(modern) || mime == "*/*" || mime == "application/*" { chosen = modern.clone()
+            best = q }
+        else if mime.eq_ignore_ascii_case("application/json") { chosen = "application/json"
+            best = q }
+    }
+    chosen
+}
+
+fn decode(text: str) -> str fails { std.Malformed } {
+    std.text.from_utf8(std.enc.percent_decode_form_bytes(std.bytes.of_str(text))?)?
+}
+
+fn get_request(target: str) -> graphql_server.Request fails { std.Malformed, std.json.Bad } {
+    let req = graphql_server.Request { query: "",query_only: true }
+    let parts = target.split("?")
+    if parts.len() != 2 { fail std.Malformed { at: 0 } }
+    for pair in parts[1].split("&") {
+        let kv = pair.split("=")
+        if kv.len() < 2 { continue }
+        let k = decode(kv[0])?
+        let val = decode(pair[kv[0].len()+1..pair.len()].clone())?
+        if k == "query" { req.query = move val }
+        else if k == "operationName" { req.operation = move val }
+        else if (k == "variables" || k == "extensions") && !val.is_empty() {
+            let .Some(vars) = graphql_server.json_variables(std.json.Value.parse(val)?) else { fail std.Malformed { at: 0 } }
+            if k == "variables" { req.variables = move vars } else { req.extensions = move vars }
+        }
+    }
+    if req.query.is_empty() && !req.extensions.values.contains("persistedQuery") { fail std.Malformed { at: 0 } }
+    req
+}
+
+fn post_request(body: str) -> graphql_server.Request fails { std.Malformed, std.json.Bad } {
+    let obj = std.json.Value.parse(body)?
+    let q = obj.get_view("query")
+    let query = if q is .Some(v) { v.as_str() ?? "" } else { "" }
+    let req = graphql_server.Request { query: move query }
+    if obj.get_view("operationName") is .Some(op) && op.kind() != .Null {
+        let .Some(k) = op.as_str() else { fail std.Malformed { at: 0 } }
+        req.operation = move k
+    }
+    if obj.get_view("variables") is .Some(v) {
+        let .Some(vars) = graphql_server.json_variables(v) else { fail std.Malformed { at: 0 } }
+        req.variables = move vars
+    }
+    if obj.get_view("extensions") is .Some(e) {
+        let .Some(ext) = graphql_server.json_variables(e) else { fail std.Malformed { at: 0 } }
+        req.extensions = move ext
+    }
+    if req.query.is_empty() && !req.extensions.values.contains("persistedQuery") { fail std.Malformed { at: 0 } }
+    req
+}
+
+impl<C,H: graphql_server.Hooks,R: graphql_server.Resolver<C>,F: Factory<C>> http.Handler for Handler<C,H,R,F> {
+    fn check_head(mut h: Self,head: http.RequestHead,rx: [u8],date: [u8],mut tx: std.bytes.Bytes) -> bool {
+        if !matches(h.options,head,rx) { return refuse(mut tx,404) }
+        if head.content_length > h.options.max_body { return refuse(mut tx,413) }
+        if head.method == .Post {
+            if !header(rx,head,"content-type").split(";")[0].trim().eq_ignore_ascii_case("application/json") { return refuse(mut tx,415) }
+        } else if head.method == .Get {
+            if h.options.csrf && header(rx,head,h.options.preflight_header).trim().is_empty() && !header(rx,head,"content-type").split(";")[0].trim().eq_ignore_ascii_case("application/json") { return refuse(mut tx,400) }
+        } else { return refuse(mut tx,405) }
+        if negotiate(header(rx,head,"accept")).is_empty() { return refuse(mut tx,406) }
+        true
+    }
+    fn handle(mut h: Self,req: http.WireRequest,rx: [u8],date: [u8],close: bool,mut tx: std.bytes.Bytes) {
+        if req.body.len.to_u64() > h.options.max_body { let _ok = refuse(mut tx,413)
+            return }
+        let parsed = try {
+            if req.head.method == .Get { get_request(read_span(rx,req.head.target))? }
+            else { post_request(read_span(rx,req.body))? }
+        } catch { std.Malformed { .. } | std.json.Bad { .. } => { let _ok = refuse(mut tx,400)
+            return } }
+        let .Some(ctx) = h.factory.context(header(rx,req.head,"authorization")) else { let _ok = refuse(mut tx,401)
+            return }
+        let mime = negotiate(header(rx,req.head,"accept"))
+        parsed.partition = ctx.partition.clone()
+        parsed.vary = ctx.vary.clone()
+        parsed.now = ctx.now
+        let response = graphql_server.execute_operation(mut h.server,parsed,ctx.value,mut h.resolver)
+        let status: u64 = 200
+        if response.data.is_none() {
+            if !response.errors.is_empty() && response.errors[0].detail.message == "GET requires a query" { status = 405 }
+            else if mime != "application/json" { status = 400 }
+        }
+        write(mut tx,status,mime,graphql_server.response_json(response),close,ctx.request_id)
+    }
+}

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["graphql_server", "client"]
+    members: ["graphql_server", "graphql_server_http", "client"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

@@ -1,0 +1,64 @@
+namespace graphql_server
+
+test "validation reference" {
+    let .Ok(s) = compile_schema("type Query { id: ID viewer(id: ID!): User search(filter: Filter): ID } type User { id: ID name: String } input Filter { id: ID } type Subscription { a: ID b: ID }") else { assert false
+        return }
+    // ExecutableDefinitions
+    assert prepare(s,"type Extra { id: ID }").is_err()
+    // KnownOperationTypes
+    assert prepare(s,"mutation { id }").is_err()
+    // UniqueOperationNames
+    assert prepare(s,"query A { id } query A { id }").is_err()
+    // LoneAnonymousOperation
+    assert prepare(s,"{ id } query A { id }").is_err()
+    // SingleFieldSubscriptions
+    assert prepare(s,"subscription { a b }").is_err()
+    // KnownTypeNames
+    assert prepare(s,"query Q($$x: Missing) { viewer(id:$$x) { id } }").is_err()
+    // FragmentsOnCompositeTypes
+    assert prepare(s,"{ ... on ID { id } }").is_err()
+    // VariablesAreInputTypes
+    assert prepare(s,"query A($$x: User) { viewer(id:$$x) { id } }").is_err()
+    // ScalarLeafs
+    assert prepare(s,"{ id { name } }").is_err()
+    // FieldsOnCorrectType
+    assert prepare(s,"{\n  nope\n}").is_err()
+    // UniqueFragmentNames
+    assert prepare(s,"{ ...F } fragment F on Query { id } fragment F on Query { id }").is_err()
+    // KnownFragmentNames
+    assert prepare(s,"{ ...Missing }").is_err()
+    // NoUnusedFragments
+    assert prepare(s,"{ id } fragment F on Query { id }").is_err()
+    // PossibleFragmentSpreads
+    assert prepare(s,"{ ... on User { name } }").is_err()
+    // NoFragmentCycles
+    assert prepare(s,"query A { id } query B { ...F } fragment F on Query { ...F }").is_err()
+    // UniqueVariableNames
+    assert prepare(s,"query A($$x: ID!, $$x: ID!) { viewer(id:$$x){id} }").is_err()
+    // NoUndefinedVariables
+    assert prepare(s,"{ viewer(id:$$x){id} }").is_err()
+    // NoUnusedVariables
+    assert prepare(s,"query A($$x: ID) { id }").is_err()
+    // KnownDirectives
+    assert prepare(s,"{ id @unknown }").is_err()
+    // UniqueDirectivesPerLocation
+    assert prepare(s,"{ id @skip(if:true) @skip(if:false) }").is_err()
+    // KnownArgumentNames
+    assert prepare(s,"{ id(bad:1) }").is_err()
+    // UniqueArgumentNames
+    assert prepare(s,"{ viewer(id:1,id:2){id} }").is_err()
+    // ValuesOfCorrectType
+    assert prepare(s,"{ viewer(id:true){id} }").is_err()
+    // ProvidedRequiredArguments
+    assert prepare(s,"{ viewer { id } }").is_err()
+    // VariablesInAllowedPosition
+    assert prepare(s,"query A($$x: ID) { viewer(id:$$x){id} }").is_err()
+    // OverlappingFieldsCanBeMerged
+    assert prepare(s,"{ x:viewer(id:1){id} x:viewer(id:2){id} }").is_err()
+    // UniqueInputFieldNames
+    assert prepare(s,"{ search(filter:{id:1,id:2}) }").is_err()
+    // Valid
+    assert prepare(s,"query A($$x: ID!) { viewer(id:$$x){id ...F} } fragment F on User { id name }").is_ok()
+    // ValidSubscription
+    assert prepare(s,"subscription { a }").is_ok()
+}

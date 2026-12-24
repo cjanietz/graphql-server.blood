@@ -1,0 +1,175 @@
+namespace graphql_server_http
+
+pub trait StreamOwner {
+    fn open(mut owner: Self,id: http.ConnId,req: http.WireRequest,rx: [u8]) -> bool
+    fn disconnect(mut owner: Self,id: http.ConnId,reason: http.StreamCloseReason)
+    fn upgraded(mut owner: Self,id: http.ConnId,fd: i32,move buffered: std.bytes.Bytes)
+}
+
+pub struct StreamHandler<T: StreamOwner> { owner: T, options: Options = Options {}, queue_bytes: u64 = 262144 }
+
+impl<T: StreamOwner> http.StreamHandler for StreamHandler<T> {
+    fn check_head(mut h: Self,head: http.RequestHead,rx: [u8],date: [u8],mut tx: std.bytes.Bytes) -> bool {
+        if !matches(h.options,head,rx) { return refuse(mut tx,404) }
+        if head.content_length > h.options.max_body { return refuse(mut tx,413) }
+        true
+    }
+    fn handle(mut h: Self,id: http.ConnId,req: http.WireRequest,rx: [u8],date: [u8],close: bool,mut tx: std.bytes.Bytes) -> http.StreamAction {
+        if req.head.upgrade {
+            let offered = header(rx,req.head,"sec-websocket-protocol").split(",")
+            let valid = false
+            for token in offered { if token.trim() == "graphql-transport-ws" { valid = true } }
+            if valid && req.head.method == .Get && header(rx,req.head,"upgrade").eq_ignore_ascii_case("websocket") && header(rx,req.head,"sec-websocket-version") == "13" && http.write_websocket_upgrade(mut tx,header(rx,req.head,"sec-websocket-key"),"Sec-WebSocket-Protocol: graphql-transport-ws\r\n",date) {
+                return .UpgradeDetach
+            }
+        } else if req.body.len.to_u64() <= h.options.max_body && h.owner.open(id,req,rx) {
+            http.begin_event_stream(mut tx,200,date)
+            return .StartSse { config: http.SseConfig { max_queue_bytes: h.queue_bytes } }
+        }
+        let _refused = refuse(mut tx,400)
+        .Respond
+    }
+    fn on_stream_close(mut h: Self,id: http.ConnId,reason: http.StreamCloseReason) { h.owner.disconnect(id,reason) }
+    fn on_upgrade_detach(mut h: Self,move detached: http.DetachedConn) {
+        let (id,fd,buffered) = http.DetachedConn.into_raw(move detached)
+        h.owner.upgraded(id,fd,move buffered)
+    }
+}
+
+pub fn sse(mut tx: std.bytes.Bytes,result: graphql_server.StreamResult) -> bool {
+    match result {
+        .Next { body } => { http.sse_event(mut tx,"next","",body)
+            true },
+        .Pending => true,
+        .Closed => false,
+        .Complete => { http.sse_event(mut tx,"complete","","")
+            false },
+        .Error { message } => {
+            http.sse_event(mut tx,"next","","{\"errors\":[{\"message\":${std.json.encode(message)}}]}")
+            http.sse_event(mut tx,"complete","","")
+            false
+        }
+    }
+}
+
+pub trait Operations {
+    fn authenticate(mut host: Self,payload: std.json.Value) -> bool
+    fn subscribe(mut host: Self,id: str,request: graphql_server.Request) -> bool
+    fn cancel(mut host: Self,id: str)
+}
+
+pub struct Socket {
+    deadline: u64,
+    max_operations: u64 = 16,
+    max_message: u64 = 1048576,
+    active: Set<str> = Set.new<str>(),
+    acknowledged: bool = false,
+    closed: bool = false,
+    fragments: std.bytes.Bytes = std.bytes.Bytes.new(),
+    partial: bool = false
+}
+
+fn frame(mut tx: std.bytes.Bytes,text: str) { http.ws_encode_frame_into(mut tx,true,1,std.bytes.of_str(text),.None) }
+
+pub fn disconnect<T: Operations>(mut ws: Socket,mut host: T) {
+    if ws.closed { return }
+    ws.closed = true
+    for id in ws.active.items_view() { host.cancel(id) }
+    ws.active = Set.new<str>()
+    ws.fragments.clear()
+}
+
+fn end_socket<T: Operations>(mut ws: Socket,mut host: T,mut tx: std.bytes.Bytes,code: u64) {
+    if ws.closed { return }
+    disconnect(mut ws,mut host)
+    let bytes: [u8;2] = [(code/256).to_u8(),(code%256).to_u8()]
+    http.ws_encode_frame_into(mut tx,true,8,bytes,.None)
+}
+
+pub fn tick<T: Operations>(mut ws: Socket,mut host: T,mut tx: std.bytes.Bytes,now: u64) {
+    if !ws.acknowledged && now >= ws.deadline { end_socket(mut ws,mut host,mut tx,4408) }
+}
+
+pub fn deliver<T: Operations>(mut ws: Socket,mut host: T,mut tx: std.bytes.Bytes,id: str,result: graphql_server.StreamResult) {
+    if !ws.active.contains(id) { return }
+    let key = std.json.encode(id)
+    match result {
+        .Pending => return,
+        .Next { body } => { frame(mut tx,"{\"type\":\"next\",\"id\":$key,\"payload\":$body}")
+            return },
+        .Error { message } => frame(mut tx,"{\"type\":\"error\",\"id\":$key,\"payload\":[{\"message\":${std.json.encode(message)}}]}"),
+        .Complete => frame(mut tx,"{\"type\":\"complete\",\"id\":$key}"),
+        .Closed => {}
+    }
+    if ws.active.remove(id) { host.cancel(id) }
+}
+
+fn message<T: Operations>(mut ws: Socket,mut host: T,mut tx: std.bytes.Bytes,text: str) -> u64 {
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(obj) = parsed else { return 4400 }
+    let .Some(tag) = obj.get_view("type") else { return 4400 }
+    let .Some(kind) = tag.as_str() else { return 4400 }
+    let payload = if obj.get_view("payload") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+    if kind == "ping" { frame(mut tx,"{\"type\":\"pong\",\"payload\":${payload.encode()}}")
+        return 0 }
+    if kind == "pong" { return 0 }
+    if kind == "connection_init" {
+        if ws.acknowledged { return 4429 }
+        if !host.authenticate(payload) { return 4403 }
+        ws.acknowledged = true
+        frame(mut tx,"{\"type\":\"connection_ack\"}")
+        return 0
+    }
+    if !ws.acknowledged { return 4401 }
+    let .Some(key) = obj.get_view("id") else { return 4400 }
+    let .Some(id) = key.as_str() else { return 4400 }
+    if id.is_empty() { return 4400 }
+    if kind == "complete" {
+        if ws.active.remove(id) { host.cancel(id) }
+        return 0
+    }
+    if kind != "subscribe" { return 4400 }
+    if ws.active.contains(id) { return 4409 }
+    if ws.active.len() >= ws.max_operations { return 1013 }
+    let req = try { post_request(payload.encode())? } catch { std.Malformed { .. } | std.json.Bad { .. } => return 4400 }
+    if !host.subscribe(id,req) {
+        frame(mut tx,"{\"type\":\"error\",\"id\":${std.json.encode(id)},\"payload\":[{\"message\":\"Subscription rejected\"}]}")
+        return 0
+    }
+    let _added = ws.active.insert(id.clone())
+    0
+}
+
+// Consume one masked client frame. The host retains any unconsumed suffix.
+pub fn receive<T: Operations>(mut ws: Socket,mut host: T,rx: [u8],mut tx: std.bytes.Bytes,now: u64) -> u64 {
+    tick(mut ws,mut host,mut tx,now)
+    if ws.closed { return 0 }
+    let decoded = http.ws_decode_frame(rx,ws.max_message)
+    if decoded is .Incomplete { return 0 }
+    let .Frame { frame: f,consumed } = move decoded else { end_socket(mut ws,mut host,mut tx,1002)
+        return 0 }
+    if !f.masked { end_socket(mut ws,mut host,mut tx,1002)
+        return consumed }
+    if f.opcode == 8 { end_socket(mut ws,mut host,mut tx,1000)
+        return consumed }
+    if f.opcode == 9 { http.ws_encode_frame_into(mut tx,true,10,f.payload,.None)
+        return consumed }
+    if f.opcode == 10 { return consumed }
+    if (f.opcode != 1 && f.opcode != 0) || ws.partial != (f.opcode == 0) {
+        end_socket(mut ws,mut host,mut tx,1002)
+        return consumed
+    }
+    if f.payload.len() > ws.max_message-ws.fragments.len() { end_socket(mut ws,mut host,mut tx,1009)
+        return consumed }
+    ws.fragments.push_bytes(f.payload)
+    ws.partial = !f.fin
+    if f.fin {
+        let decoded_text = try ws.fragments.to_str()
+        ws.fragments.clear()
+        let .Ok(text) = move decoded_text else { end_socket(mut ws,mut host,mut tx,1007)
+            return consumed }
+        let code = message(mut ws,mut host,mut tx,text)
+        if code != 0 { end_socket(mut ws,mut host,mut tx,code) }
+    }
+    consumed
+}

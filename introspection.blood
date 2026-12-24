@@ -1,0 +1,128 @@
+namespace graphql_server
+
+fn meta_sdl() -> str {
+    "type __Schema { description: String types: [__Type!]! queryType: __Type! mutationType: __Type subscriptionType: __Type directives: [__Directive!]! }
+    type __Type { kind: __TypeKind! name: String description: String specifiedByURL: String fields(includeDeprecated:Boolean=false): [__Field!] interfaces: [__Type!] possibleTypes: [__Type!] enumValues(includeDeprecated:Boolean=false): [__EnumValue!] inputFields(includeDeprecated:Boolean=false): [__InputValue!] ofType: __Type isOneOf: Boolean }
+    type __Field { name: String! description: String args(includeDeprecated:Boolean=false): [__InputValue!]! type: __Type! isDeprecated: Boolean! deprecationReason: String }
+    type __InputValue { name: String! description: String type: __Type! defaultValue: String isDeprecated: Boolean! deprecationReason: String }
+    type __EnumValue { name: String! description: String isDeprecated: Boolean! deprecationReason: String }
+    type __Directive { name: String! description: String isRepeatable: Boolean! locations: [__DirectiveLocation!]! args(includeDeprecated:Boolean=false): [__InputValue!]! }
+    enum __TypeKind { SCALAR OBJECT INTERFACE UNION ENUM INPUT_OBJECT LIST NON_NULL }
+    enum __DirectiveLocation { QUERY MUTATION SUBSCRIPTION FIELD FRAGMENT_DEFINITION FRAGMENT_SPREAD INLINE_FRAGMENT VARIABLE_DEFINITION SCHEMA SCALAR OBJECT FIELD_DEFINITION ARGUMENT_DEFINITION INTERFACE UNION ENUM ENUM_VALUE INPUT_OBJECT INPUT_FIELD_DEFINITION DIRECTIVE_DEFINITION }
+    directive @include(if:Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+    directive @skip(if:Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+    directive @deprecated(reason:String = \"No longer supported\") on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE
+    directive @specifiedBy(url:String!) on SCALAR
+    directive @oneOf on INPUT_OBJECT
+    type __Root { __schema: __Schema! __type(name:String!): __Type }"
+}
+
+fn install_meta(mut s: Schema) {
+    let .Ok(tree) = graphql.parse(meta_sdl()) else { return }
+    for n in tree.root.children {
+        let key = key_for(n)
+        if s.names.contains(key) { continue }
+        s.names.insert(key.clone(),s.definitions.len())
+        s.definitions.push(n.clone())
+    }
+}
+
+fn lookup_field(s: Schema,t: graphql.Node,k: str) -> Option<view graphql.Node> {
+    if (k == "__schema" || k == "__type") && s.roots.lookup("query") is .Some(q) && q == name(t) {
+        let .Some(root) = s.definition("__Root") else { return .None }
+        return member(root,.Fields,k)
+    }
+    member(t,.Fields,k)
+}
+
+fn meta_object(kind: str,n: graphql.Node) -> graphql.Node {
+    let x = object_value(kind)
+    x.children.push(n.clone())
+    x
+}
+
+fn meta_type(s: Schema,key: str) -> graphql.Node {
+    if s.definition(key) is .Some(d) && key != "__Root" && !key.starts_with("@") && key != "#schema" { return meta_object("__Type",d) }
+    null_value()
+}
+
+fn meta_ref(s: Schema,n: graphql.Node) -> graphql.Node {
+    if n.kind == .NamedType { return meta_type(s,name(n)) }
+    meta_object("__Type",n)
+}
+
+fn boolean_value(b: bool) -> graphql.Node { graphql.Node { kind: .BooleanValue,value: if b { "true" } else { "false" } } }
+
+fn meta_kind(k: graphql.Kind) -> str {
+    match k {
+        .ObjectTypeDefinition => "OBJECT", .InterfaceTypeDefinition => "INTERFACE",
+        .UnionTypeDefinition => "UNION", .EnumTypeDefinition => "ENUM",
+        .InputObjectTypeDefinition => "INPUT_OBJECT", .ListType => "LIST",
+        .NonNullType => "NON_NULL", _ => "SCALAR"
+    }
+}
+
+fn resolve_meta(s: Schema,parent: graphql.Node,k: str,args: Variables) -> graphql.Node {
+    if k == "__schema" { return object_value("__Schema") }
+    if k == "__type" {
+        if args.values.get_view("name") is .Some(v) { return meta_type(s,v.value) }
+        return null_value()
+    }
+    let list = graphql.Node { kind: .ListValue }
+    if parent.value == "__Schema" {
+        if k == "types" || k == "directives" {
+            for d in s.definitions {
+                if d.kind == .DirectiveDefinition {
+                    if k == "directives" { list.children.push(meta_object("__Directive",d)) }
+                } else if k == "types" && d.kind != .SchemaDefinition && name(d) != "__Root" { list.children.push(meta_object("__Type",d)) }
+            }
+            return list
+        }
+        let op = match k { "queryType" => "query", "mutationType" => "mutation", "subscriptionType" => "subscription", _ => "" }
+        if s.roots.lookup(op) is .Some(key) { return meta_type(s,key) }
+        return null_value()
+    }
+    if parent.children.is_empty() { return null_value() }
+    let n = parent.children[0]
+    let kind = n.kind
+    if k == "kind" { return string_value(meta_kind(kind)) }
+    if k == "name" && !name(n).is_empty() { return string_value(name(n)) }
+    if k == "description" && child(n,.Description) is .Some(desc) { return string_value(desc.value) }
+    if (k == "type" || k == "ofType") && child(n,.Type) is .Some(t) { return meta_ref(s,t) }
+    if k == "isRepeatable" { return boolean_value(n.repeatable) }
+    if k == "isOneOf" && kind == .InputObjectTypeDefinition { return boolean_value(member(n,.Directives,"oneOf").is_some()) }
+    if k == "isDeprecated" { return boolean_value(member(n,.Directives,"deprecated").is_some()) }
+    if k == "deprecationReason" && member(n,.Directives,"deprecated") is .Some(d) {
+        if member(d,.Arguments,"reason") is .Some(a) { return string_value(a.children[1].value) }
+        return string_value("No longer supported")
+    }
+    if k == "specifiedByURL" && member(n,.Directives,"specifiedBy") is .Some(d) && member(d,.Arguments,"url") is .Some(a) { return string_value(a.children[1].value) }
+    if k == "defaultValue" && child(n,.DefaultValue) is .Some(v) && v.span is .Some(span) {
+        if span.end <= s.source.len() && s.source.is_char_boundary(span.start) && s.source.is_char_boundary(span.end) { return string_value(s.source[span.start..span.end].clone()) }
+        if v.kind == .BooleanValue { return string_value(v.value) }
+        if v.kind == .StringValue { return string_value(std.json.encode(v.value)) }
+    }
+    if k == "possibleTypes" && (kind == .InterfaceTypeDefinition || kind == .UnionTypeDefinition) {
+        for obj in s.definitions {
+            if s.possible(name(n),name(obj)) { list.children.push(meta_object("__Type",obj)) }
+        }
+        return list
+    }
+    let fields = kind == .ObjectTypeDefinition || kind == .InterfaceTypeDefinition
+    if (k == "fields" || k == "interfaces") && !fields { return null_value() }
+    if k == "enumValues" && kind != .EnumTypeDefinition { return null_value() }
+    if k == "inputFields" && kind != .InputObjectTypeDefinition { return null_value() }
+    let include = if args.values.get_view("includeDeprecated") is .Some(v) { v.value == "true" } else { false }
+    if k == "fields" || k == "args" || k == "interfaces" || k == "inputFields" || k == "locations" || k == "enumValues" {
+        for x in n.children {
+            if !include && member(x,.Directives,"deprecated").is_some() { continue }
+            if k == "fields" && x.role == .Fields { list.children.push(meta_object("__Field",x)) }
+            if k == "interfaces" && x.role == .Interfaces { list.children.push(meta_ref(s,x)) }
+            if k == "locations" && x.role == .Locations { list.children.push(string_value(x.value)) }
+            if k == "enumValues" && x.role == .Values { list.children.push(meta_object("__EnumValue",x)) }
+            if (k == "args" && x.role == .Arguments) || (k == "inputFields" && x.role == .Fields) { list.children.push(meta_object("__InputValue",x)) }
+        }
+        return list
+    }
+    null_value()
+}

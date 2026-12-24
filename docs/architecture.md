@@ -1,6 +1,6 @@
 # Integration boundaries
 
-The application owns the listener, routing and HTTP grants. The library depends only on the graphql parser with an empty capability set. Syntax parsing gives us an AST or diagnostic. Schema validation, resolver execution and response formatting are future layers.
+The application owns the listener, routing and HTTP grants. The library depends only on the graphql parser with an empty capability set. Syntax parsing gives us an AST or diagnostic. The core validates schemas and operations, dispatches resolvers and completes responses.
 
 ## Two consumers
 
@@ -8,7 +8,7 @@ Run `blood pkg fetch`, then `sh tests/consumer.sh`. The client depends on graphq
 
 Run `sh tests/http.sh fetch`, then `sh tests/http.sh`. The [HTTP client](../tests/http/package.blood.example) adds Blood's http package with Clock, Fs, Net, Process, Random and Scheduler. Approve transitive grants at the [workspace root](../tests/http/workspace.blood.example). The routes start at http, with Clock for schedule, Fs for tls, and Fs and Net for tls.io.
 
-The [fixture](../tests/http/handler.blood.example) typechecks both handler methods and the call to serve_handler with a borrowed listener. Its test serializes a version response in memory. It never binds a port. Keep a future HTTP adapter in a separate package so these grants remain optional.
+The [fixture](../tests/http/handler.blood.example) typechecks both handler methods and the call to serve_handler with a borrowed listener. Its test serializes a version response in memory. It never binds a port. The optional adapter is exercised separately over loopback.
 
 ## Resolver experiment
 
@@ -31,4 +31,29 @@ sed 's/start(mut state)/start(state)/' tests/extensions.blood.example > "$dir/pr
 (cd "$dir" && blood test)
 ```
 
-The first reports `service_wiring` at Clock.now. Declare Clock on the resolver and provide it at the root. The second reports `convention_mismatch` because a view cannot satisfy the mutable hook argument. Use an explicit mutable borrow. Run `blood map --sig graphql_server` to verify that only the version accessor ships.
+The first reports `service_wiring` at Clock.now. Declare Clock on the resolver and provide it at the root. The second reports `convention_mismatch` because a view cannot satisfy the mutable hook argument. Use an explicit mutable borrow. Run `blood map --sig graphql_server` to inspect the current public surface.
+
+## Field dispatch
+
+Blood 0.0.20 compiled the two-service dispatcher in the external consumer with
+empty grants. The same borrowed context selects 42 and 7 from separate services.
+A denied counter access returns Denied. Use schema-local field indexes and
+keep the typed service aggregate in the application. Run sh tests/consumer.sh.
+
+## Optional adapter package
+
+The isolated workspace built by tests/http.sh copies http/*.blood into the
+graphql_server_http member alongside graphql_server and client. Use those
+three member names and the example workspace grants when consuming a checkout.
+The HTTP consumer resolves the native packages using tests/http/package.lock.
+The direct consumer retains empty grants. The two scripts compile independently.
+
+## Streaming ownership probe
+
+Blood 0.0.20 typechecked http/stream.blood in the isolated HTTP consumer.
+StartSse writes an event-stream head with a bounded native queue. The reactor
+calls on_stream_close with the generational connection ID on disconnect,
+overflow or drain. UpgradeDetach hands off the descriptor and unread bytes
+once the 101 response flushes. The host owns the raw descriptor after
+StreamOwner.upgraded and must close it. The producer probe compiles separately
+with no networking. These checks cover the contract, not live socket timing.

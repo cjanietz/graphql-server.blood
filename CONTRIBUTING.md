@@ -5,3 +5,5 @@ Follow the [development guide](docs/development.md) to fetch dependencies and ru
 Use the `.blood.example` suffix for client sources. Blood scans ordinary `.blood` files in Git dependencies and rejects public items outside the package namespace.
 
 For sensitive findings, follow [private reporting](SECURITY.md).
+
+Both packages share a version and the [MIT license](LICENSE). Keep HTTP grants in the adapter fixture and run the core consumer with empty grants. Run `blood test --asan` and `blood test --ubsan` before publication.

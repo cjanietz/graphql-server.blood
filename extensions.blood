@@ -1,0 +1,90 @@
+namespace graphql_server
+
+@derive(Copy)
+pub struct CacheOptions {
+    documents: u64 = 0,
+    responses: u64 = 0,
+    ttl: u64 = 0,
+    persisted: u64 = 0,
+    registered_only: bool = false,
+    generation: u64 = 0,
+    telemetry: bool = false
+}
+
+pub struct Cached { data: str, created: u64 }
+pub struct Metrics {
+    hits: u64 = 0, misses: u64 = 0, responses: u64 = 0, failures: u64 = 0,
+    requests: u64 = 0, in_flight: u64 = 0, elapsed: Map<str,u64> = Map.new<str,u64>()
+}
+pub struct Stores {
+    last_trace: Vec<Span> = [],
+    documents: Map<str,Prepared> = Map.new<str,Prepared>(),
+    responses: Map<str,Cached> = Map.new<str,Cached>(),
+    registered: Map<str,str> = Map.new<str,str>(),
+    persisted: Map<str,str> = Map.new<str,str>(),
+    metrics: Metrics = Metrics {}
+}
+
+fn save<T>(mut store: Map<str,T>,key: str,move item: T,cap: u64) {
+    if cap == 0 { return }
+    while store.len() >= cap && !store.contains(key) {
+        let first = store.keys_view()[0].clone()
+        let _dropped = store.shift_remove(first)
+    }
+    store.insert(key.clone(),move item)
+}
+
+pub fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+pub fn register<H: Hooks>(mut srv: Server<H>,source: str) -> str fails { Problem } {
+    if srv.config.cache.persisted == 0 { fail Problem { message: "Registry disabled" } }
+    if prepare(srv.schema,source) is .Err(e) { fail e.clone() }
+    let id = digest(source)
+    save(mut srv.stores.registered,id,source.clone(),srv.config.cache.persisted)
+    id
+}
+
+fn persisted_id(req: Request) -> str fails { Problem } {
+    let .Some(info) = req.extensions.values.get_view("persistedQuery") else { return "" }
+    let version = property(info,"version")
+    let hash = property(info,"sha256Hash")
+    if version.kind != .IntValue || version.value != "1" || hash.kind != .StringValue || hash.value.len() != 64 {
+        fail Problem { message: "PersistedQueryNotSupported" }
+    }
+    hash.value.clone()
+}
+
+fn source_for<H: Hooks>(srv: Server<H>,req: Request,id: str) -> str fails { Problem } {
+    if id.is_empty() {
+        if srv.config.cache.registered_only { fail Problem { message: "Unregistered operation" } }
+        return req.query.clone()
+    }
+    if srv.config.cache.persisted == 0 { fail Problem { message: "PersistedQueryNotSupported" } }
+    if !req.query.is_empty() && digest(req.query) != id { fail Problem { message: "Persisted query hash mismatch" } }
+    if srv.stores.registered.lookup(id) is .Some(approved) { return approved.clone() }
+    if srv.config.cache.registered_only { fail Problem { message: "PersistedQueryNotFound" } }
+    if srv.stores.persisted.lookup(id) is .Some(source) { return source.clone() }
+    if req.query.is_empty() || srv.config.cache.registered_only { fail Problem { message: "PersistedQueryNotFound" } }
+    req.query.clone()
+}
+
+fn doc_key<H: Hooks>(srv: Server<H>,source: str) -> str {
+    let c = srv.config
+    "${digest(srv.schema.source)}:${c.cache.generation}:${c.max_bytes}:${c.max_tokens}:${c.max_comments}:${c.max_depth}:${digest(source)}"
+}
+
+fn cache_key(req: Request,document: str) -> str {
+    let parts: Vec<str> = []
+    for k in req.variables.values.keys_view() {
+        if req.variables.values.get_view(k) is .Some(v) { parts.push("${std.json.encode(k)}:${canonical(v)}") }
+    }
+    parts.sort()
+    let fields: Vec<str> = [document.clone(),req.operation.clone(),req.partition.clone(),req.vary.clone(),std.text.join(parts,",")]
+    digest(std.json.encode(fields))
+}
+
+fn cached_data(stores: Stores,key: str,now: u64,ttl: u64) -> Option<str> {
+    let .Some(entry) = stores.responses.get_view(key) else { return .None }
+    if now < entry.created || now-entry.created >= ttl { return .None }
+    .Some(entry.data.clone())
+}

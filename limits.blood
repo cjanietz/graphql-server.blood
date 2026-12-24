@@ -1,0 +1,78 @@
+namespace graphql_server
+
+pub struct Limits {
+    depth: u64 = 20,
+    aliases: u64 = 100,
+    cost: u64 = 1000,
+    errors: u64 = 50,
+    list_size: u64 = 10,
+    weights: Map<str,u64> = Map.new<str,u64>()
+}
+
+@derive(Copy)
+struct Budget { cost: u64 = 0, aliases: u64 = 0 }
+
+fn limit_error() -> Problem { Problem { message: "Operation limit exceeded", code: "OPERATION_LIMIT_EXCEEDED" } }
+
+fn product(a: u64,b: u64,cap: u64) -> u64 fails { Problem } {
+    if b != 0 && a > cap/b { fail limit_error() }
+    a*b
+}
+
+fn estimate(s: Schema,p: Prepared,n: graphql.Node,parent: str,vars: Variables,limits: Limits,
+    depth: u64,scale: u64,mut budget: Budget) fails { Problem } {
+    if depth > limits.depth { fail limit_error() }
+    let fields = Fields {}
+    gather(s,p,vars,parent,n,mut fields)
+    let .Some(t) = s.definition(parent) else { fail limit_error() }
+    for f in fields.items {
+        if child(f,.Alias).is_some() { budget.aliases += 1 }
+        if budget.aliases > limits.aliases { fail limit_error() }
+        let k = name(f)
+        let weight = limits.weights.lookup("$parent.$k") ?? 1
+        let .Some(def) = lookup_field(s,t,k) else {
+            if scale > limits.cost-budget.cost { fail limit_error() }
+            budget.cost += scale
+            continue
+        }
+        let nested = type_text(def).starts_with("[")
+        let multiplier = 1u64
+        if nested {
+            multiplier = limits.list_size
+            let args = inputs(s,def,f,.Arguments,n,vars,false,0)?
+            for key in ["first","last","limit"] {
+                if args.values.get_view(key) is .Some(v) && v.kind == .IntValue {
+                    multiplier = try { std.num.parse_u64(v.value)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail limit_error() }
+                    break
+                }
+            }
+        }
+        let factor = product(scale,std.num.max(multiplier,1u64),limits.cost)?
+        budget.cost += product(factor,std.num.max(weight,1u64),limits.cost-budget.cost)?
+        if child(f,.SelectionSet).is_none() { continue }
+        let target = type_name(def)
+        let worst = budget
+        for d in s.definitions {
+            if d.kind != .ObjectTypeDefinition || !s.possible(target,name(d)) { continue }
+            let branch = budget
+            estimate(s,p,f,name(d),vars,limits,depth+1,factor,mut branch)?
+            worst.cost = std.num.max(worst.cost,branch.cost)
+            worst.aliases = std.num.max(worst.aliases,branch.aliases)
+        }
+        budget.cost = worst.cost
+        budget.aliases = worst.aliases
+    }
+}
+
+pub fn complexity(s: Schema,p: Prepared,op: graphql.Node,vars: Variables,limits: Limits) -> u64 fails { Problem } {
+    let .Some(root) = s.roots.lookup(op.value) else { fail limit_error() }
+    let b = Budget {}
+    estimate(s,p,op,root,vars,limits,1,1,mut b)?
+    b.cost
+}
+
+fn coded(e: Problem,code: str) -> Response {
+    let r = request_error(e)
+    r.errors[0].extensions.insert("code",code.clone())
+    r
+}

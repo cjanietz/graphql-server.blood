@@ -44,6 +44,19 @@ blood pkg fetch
 sh tests/http.sh fetch
 ```
 
-Then run `sh tests/verify.sh` offline. No Node.js or OpenSpec installation is required. This checks lock consistency, establishes a compiler head with `blood check`, then runs frozen lint and debug and release tests. It also runs the direct and HTTP consumers in temporary workspaces. Expect four passing tests per build (including the parser's inline test), four direct consumer tests and one HTTP test.
+Then run `sh tests/verify.sh` offline. No Node.js or OpenSpec installation is required. This checks lock consistency, establishes a compiler head with `blood check`, then runs frozen lint and debug and release tests. It also runs the direct and HTTP consumers in temporary workspaces. The current suite runs 25 tests per build, seven direct consumer tests and four HTTP tests, followed by a Python 3 loopback check.
 
 After an intentional parser update, run `blood pkg lock` and `sh tests/http.sh lock`, review both lockfiles and repeat preparation. A stale lock fails verification. The root lock may be regenerated during that check, so inspect its diff before retrying.
+
+## Test a Git installation
+
+After pushing main, CI runs the following network check from the pushed checkout.
+Pull requests use the local checkout and skip this step.
+
+```sh
+sh tests/git-consumer.sh https://github.com/cjanietz/graphql-server.blood.git "$(git rev-parse HEAD)"
+```
+
+This checks that only the server and pinned parser resolve, runs the query,
+then repeats with an offline lock and verifies that the lock stays unchanged.
+For a local commit use "file://$PWD" as the first argument.

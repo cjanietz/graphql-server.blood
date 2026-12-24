@@ -1,0 +1,103 @@
+namespace graphql_server
+
+struct Spy { calls: Vec<str> = [], stored: u64 = 0 }
+fn Spy.record(mut spy: Spy, key: str) {
+    spy.calls.push(key.clone())
+    if key == "write" { spy.stored = 7 }
+}
+
+test "resolver spy" {
+    let spy = Spy {}
+    spy.record("write")
+    spy.record("read")
+    assert spy.calls == ["write","read"]
+    assert spy.calls != ["read","write"]
+    assert spy.stored == 7
+}
+
+impl Resolver<str> for Spy {
+    fn resolve(mut spy: Self,ctx: str,id: u64,key: str,parent: graphql.Node,args: Variables) -> Result<Option<graphql.Node>,Problem> {
+        spy.record(key)
+        if key == "write" || key == "read" { return .Ok(.Some(graphql.Node { kind: .IntValue,value: "${spy.stored}" })) }
+        if key == "bad" { return .Err(Problem { message: "Failed" }) }
+        if key == "viewer" {
+            let user = object_value("User")
+            put(mut user,"name",string_value(ctx))
+            return .Ok(.Some(move user))
+        }
+        if key == "invalid" { return .Ok(.Some(object_value("Query"))) }
+        if key == "numbers" || key == "strict" {
+            return .Ok(.Some(graphql.Node { kind: .ListValue,children: [
+                graphql.Node { kind: .IntValue,value: "1" },string_value("bad"),graphql.Node { kind: .IntValue,value: "3" }
+            ] }))
+        }
+        .Ok(.None)
+    }
+}
+
+fn sample_schema() -> Schema fails { Problem } {
+    let .Ok(s) = compile_schema("interface Node { name: String } type User implements Node { name: String } type Query { viewer: User invalid: Node numbers: [Int] strict: [Int!] } type Mutation { write: Int read: Int bad: Int! }") else { fail Problem { message: "Schema" } }
+    s
+}
+
+fn sample(s: Schema,source: str,mut spy: Spy) -> Response {
+    match prepare(s,source) {
+        .Ok(p) => execute(s,p,"","",Variables {},"Ada",mut spy),
+        .Err(e) => request_error(e)
+    }
+}
+
+test "execution collection" {
+    let s = sample_schema()?
+    let spy = Spy {}
+    let r = sample(s,"{ ...A ...B numbers @skip(if:true) } fragment A on Query { a:viewer { name } } fragment B on Query { a:viewer { __typename } }",mut spy)
+    assert r.data is .Some("{\"a\":{\"name\":\"Ada\",\"__typename\":\"User\"}}")
+    assert spy.calls == ["viewer","name"]
+    let invalid = sample(s,"{ invalid { name } }",mut spy)
+    assert invalid.errors.len() == 1 && invalid.errors[0].detail.column == 3
+    assert sample(s,"{ missing }",mut spy).data.is_none()
+}
+
+test "execution reference" {
+    let s = sample_schema()?
+    let spy = Spy {}
+    let a = sample(s,"mutation { write read }",mut spy)
+    assert a.data is .Some("{\"write\":7,\"read\":7}")
+    assert spy.calls == ["write","read"]
+    let b = sample(s,"{ alias: numbers }",mut spy)
+    assert b.data is .Some("{\"alias\":[1,null,3]}")
+    assert b.errors.len() == 1
+    assert b.errors[0].path == ["\"alias\"","1"]
+    assert b.errors[0].detail.line == 1 && b.errors[0].detail.column == 3
+    let c = sample(s,"{ strict }",mut spy)
+    assert c.data is .Some("{\"strict\":null}") && c.errors.len() == 1
+    spy.calls.clear()
+    let d = sample(s,"mutation { bad read }",mut spy)
+    assert d.data is .Some("null") && spy.calls == ["bad"]
+}
+
+test "standard introspection" {
+    let spy = Spy {}
+    let s = sample_schema()?
+    let r = sample(s,"\n    query IntrospectionQuery {\n      __schema {\n        \n        queryType { name kind }\n        mutationType { name kind }\n        subscriptionType { name kind }\n        types {\n          ...FullType\n        }\n        directives {\n          name\n          description\n          \n          \n          \n          locations\n          args {\n            ...InputValue\n          }\n        }\n      }\n    }\n\n    fragment FullType on __Type {\n      kind\n      name\n      description\n      \n      \n      fields(includeDeprecated: true) {\n        name\n        description\n        args {\n          ...InputValue\n        }\n        type {\n          ...TypeRef\n        }\n        isDeprecated\n        deprecationReason\n      }\n      inputFields {\n        ...InputValue\n      }\n      interfaces {\n        ...TypeRef\n      }\n      enumValues(includeDeprecated: true) {\n        name\n        description\n        isDeprecated\n        deprecationReason\n      }\n      possibleTypes {\n        ...TypeRef\n      }\n    }\n\n    fragment InputValue on __InputValue {\n      name\n      description\n      type { ...TypeRef }\n      defaultValue\n      \n      \n    }\n\n    fragment TypeRef on __Type {\n      kind\n      name\n      ofType {\n        name\n        kind\n        ofType {\n          name\n          kind\n          ofType {\n            name\n            kind\n            ofType {\n              name\n              kind\n              ofType {\n                name\n                kind\n                ofType {\n                  name\n                  kind\n                  ofType {\n                    name\n                    kind\n                    ofType {\n                      name\n                      kind\n                      ofType {\n                        name\n                        kind\n                      }\n                    }\n                  }\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  ",mut spy)
+    assert r.errors.is_empty()
+    let .Some(data) = r.data else { assert false
+        return }
+    assert data.contains("NON_NULL") && data.contains("possibleTypes") && data.contains("deprecated")
+    assert spy.calls.is_empty()
+    let missing = sample(s,"{ __type(name: \"Missing\") { name } }",mut spy)
+    assert missing.data is .Some("{\"__type\":null}") && missing.errors.is_empty()
+}
+
+pub fn bench_sequential(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(s) = compile_schema("type Query { viewer: User } type User { name: String }") else { return 0 }
+    let .Ok(p) = prepare(s,"{ viewer { name } }") else { return 0 }
+    let spy = Spy {}
+    let bytes: u64 = 0
+    while b.step() {
+        let response = execute(s,p,"","",Variables {},"Ada",mut spy)
+        if response.data is .Some(data) { bytes += data.len() }
+        spy.calls.clear()
+    }
+    bytes
+}

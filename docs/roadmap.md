@@ -1,12 +1,14 @@
-# Roadmap
+# Implementation coverage
 
-The current library reports its version. The tests demonstrate parsing and integration patterns. The following features are planned.
+The current development version contains schema compilation, validation,
+direct execution, lifecycle hooks, the optional HTTP package, request limits,
+caching and subscription primitives. See the [guide index](../README.md).
 
-1. Compile SDL into a type registry and bind application resolvers.
-2. Validate operations, select by name and coerce variables.
-3. Execute queries and mutations with field completion, error paths and null propagation.
-4. Add direct execution with typed context, Apollo-inspired schema options, validation rules, error formatting and lifecycle callbacks. Allow plugins to contribute response extensions.
-5. Connect an optional Blood HTTP adapter to the same pipeline. Support JSON POST and query-only GET.
-6. Apply finite parser budgets, operation limits, CSRF checks and safe error defaults before exposing a production endpoint.
-7. Add persisted queries, bounded caches, metrics and tracing.
-8. Investigate streaming transports and subscription cancellation.
+The validation corpus samples individual rules. It does not certify full
+GraphQL specification conformance. The standard introspection document is
+tested through direct execution. Admission limits may require tuning for
+large introspection workloads. The host supplies cancellation, clock,
+authorization, streaming I/O and application services.
+
+Follow-up coverage should include the complete upstream validation and
+execution suites, live streaming interoperability and application load tests.

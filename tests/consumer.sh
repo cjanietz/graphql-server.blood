@@ -15,4 +15,4 @@ cp -R .blood/pkgs "$dir/.blood/"
 cd "$dir"
 blood test -k 'consumer ' >results || { cat results; exit 1; }
 cat results
-grep -q 'passed=4 ' results
+grep -q 'passed=7 ' results

@@ -1,0 +1,22 @@
+namespace client
+
+struct Greeting {}
+impl graphql_server.Resolver<str> for Greeting {
+    fn resolve(mut app: Self, ctx: str, id: u64, key: str, parent: graphql.Node, args: graphql_server.Variables) -> Result<Option<graphql.Node>, graphql_server.Problem> {
+        .Ok(.Some(graphql_server.string_value(ctx)))
+    }
+}
+
+test "consumer greeting" {
+    let .Ok(schema) = graphql_server.compile_schema("type Query { hello: String! }") else {
+        assert false
+        return
+    }
+    let .Ok(query) = graphql_server.prepare(schema, "{ hello }") else {
+        assert false
+        return
+    }
+    let app = Greeting {}
+    let result = graphql_server.execute(schema, query, "", "", graphql_server.Variables {}, "Ada", mut app)
+    assert graphql_server.response_json(result) == "{\"data\":{\"hello\":\"Ada\"}}"
+}

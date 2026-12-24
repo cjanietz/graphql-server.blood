@@ -1,0 +1,235 @@
+namespace graphql_server
+
+pub struct Problem { message: str, code: str = "", line: u64 = 1, column: u64 = 1 }
+pub struct Schema {
+    source: str = "",
+    definitions: Vec<graphql.Node> = [],
+    names: Map<str,u64> = Map.new<str,u64>(),
+    bindings: Map<str,u64> = Map.new<str,u64>(),
+    roots: Map<str,str> = Map.new<str,str>()
+}
+
+fn problem(text: str, n: graphql.Node, message: str) -> Problem {
+    let .Some(s) = n.span else { return Problem { message: message.clone() } }
+    let p = graphql.position(text, s.start)
+    Problem { message: message.clone(), line: p.line, column: p.column }
+}
+
+pub fn child(n: graphql.Node, role: graphql.Role) -> Option<view graphql.Node> {
+    for i in 0..n.children.len() { let c = n.children[i]
+        if c.role == role { return n.children.get_view(i) } }
+    .None
+}
+
+pub fn name(n: graphql.Node) -> str {
+    let .Some(c) = child(n, .Name) else { return "" }
+    c.value.clone()
+}
+
+pub fn type_name(n: graphql.Node) -> str {
+    if n.kind == .NamedType { return name(n) }
+    let .Some(c) = child(n, .Type) else { return "" }
+    type_name(c)
+}
+
+pub fn type_text(n: graphql.Node) -> str {
+    if n.kind == .NamedType { return name(n) }
+    let .Some(c) = child(n, .Type) else { return "" }
+    let t = type_text(c)
+    if n.kind == .ListType { return "[$t]" }
+    if n.kind == .NonNullType { return "$t!" }
+    t
+}
+
+pub fn member(n: graphql.Node, role: graphql.Role, key: str) -> Option<view graphql.Node> {
+    for i in 0..n.children.len() { let c = n.children[i]
+        if c.role == role && name(c) == key { return n.children.get_view(i) } }
+    .None
+}
+
+pub fn Schema.definition(s: Schema, key: str) -> Option<view graphql.Node> {
+    let .Some(i) = s.names.lookup(key) else { return .None }
+    s.definitions.get_view(i)
+}
+
+pub fn Schema.bind(s: Schema, parent: str, field: str) -> Result<u64, Problem> {
+    let key = "$parent.$field"
+    let .Some(id) = s.bindings.lookup(key) else { return .Err(Problem { message: "Unknown field $key" }) }
+    .Ok(id)
+}
+
+fn base_kind(k: graphql.Kind) -> graphql.Kind {
+    match k {
+        .SchemaExtension => .SchemaDefinition,
+        .ObjectTypeExtension => .ObjectTypeDefinition,
+        .InputObjectTypeExtension => .InputObjectTypeDefinition,
+        .InterfaceTypeExtension => .InterfaceTypeDefinition,
+        .UnionTypeExtension => .UnionTypeDefinition,
+        .EnumTypeExtension => .EnumTypeDefinition,
+        .ScalarTypeExtension => .ScalarTypeDefinition,
+        .DirectiveExtension => .DirectiveDefinition,
+        _ => k
+    }
+}
+
+fn key_for(n: graphql.Node) -> str {
+    let k = base_kind(n.kind)
+    if k == .SchemaDefinition { return "#schema" }
+    if k == .DirectiveDefinition { return "@${name(n)}" }
+    name(n)
+}
+
+pub fn compile_schema(text: str) -> Result<Schema, Problem> {
+    let .Ok(tree) = graphql.parse_with(text, graphql.Options { max_bytes: 1048576, max_tokens: 100000, max_comments: 10000 }) else {
+        return .Err(Problem { message: "Invalid schema syntax" })
+    }
+    let s = Schema { source: text.clone() }
+    for n in tree.root.children {
+        if n.kind != base_kind(n.kind) { continue }
+        if n.kind == .OperationDefinition || n.kind == .FragmentDefinition { return .Err(problem(text,n,"Expected SDL")) }
+        let key = key_for(n)
+        if s.names.contains(key) { return .Err(problem(text,n,"Duplicate definition $key")) }
+        s.names.insert(key.clone(),s.definitions.len())
+        s.definitions.push(n.clone())
+    }
+    for scalar in ["Int","Float","Boolean","ID","String"] {
+        if s.names.contains(scalar) { continue }
+        let n = graphql.Node { kind: .ScalarTypeDefinition }
+        n.children.push(graphql.Node { kind: .Name, role: .Name, value: scalar.clone() })
+        s.names.insert(scalar.clone(),s.definitions.len())
+        s.definitions.push(move n)
+    }
+    for n in tree.root.children {
+        if n.kind == base_kind(n.kind) { continue }
+        let key = key_for(n)
+        let .Some(i) = s.names.lookup(key) else { return .Err(problem(text,n,"Unknown extension target $key")) }
+        if s.definitions[i].kind != base_kind(n.kind) { return .Err(problem(text,n,"Wrong extension kind $key")) }
+        for c in n.children { if c.role != .Name { s.definitions[i].children.push(c.clone()) } }
+    }
+    for n in s.definitions {
+        let parent = name(n)
+        for f in n.children {
+            if f.role == .OperationTypes {
+                if s.roots.contains(f.value) { return .Err(problem(text,f,"Duplicate root")) }
+                s.roots.insert(f.value.clone(),type_name(f))
+            }
+            if f.role == .Fields && n.kind != .InputObjectTypeDefinition {
+                let key = "$parent.${name(f)}"
+                s.bindings.insert(key.clone(),s.bindings.len())
+            }
+        }
+    }
+    if !s.names.contains("#schema") {
+        s.roots.insert("query","Query")
+        if s.names.contains("Mutation") { s.roots.insert("mutation","Mutation") }
+        if s.names.contains("Subscription") { s.roots.insert("subscription","Subscription") }
+    }
+    if validate_schema(s,text) is .Some(e) { return .Err(move e) }
+    install_meta(mut s)
+    .Ok(move s)
+}
+
+pub fn Schema.possible(s: Schema, abstract_name: str, concrete: str) -> bool {
+    let .Some(obj) = s.definition(concrete) else { return false }
+    if obj.kind != .ObjectTypeDefinition { return false }
+    if abstract_name == concrete { return true }
+    let .Some(parent) = s.definition(abstract_name) else { return false }
+    if parent.kind == .UnionTypeDefinition { return member(parent,.Types,concrete).is_some() }
+    parent.kind == .InterfaceTypeDefinition && member(obj,.Interfaces,abstract_name).is_some()
+}
+
+fn subtype(s: Schema, actual: graphql.Node, expected: graphql.Node) -> bool {
+    if actual.kind == .NonNullType && expected.kind != .NonNullType {
+        return subtype(s,actual.children[0],expected)
+    }
+    if actual.kind != expected.kind { return false }
+    if actual.kind == .NamedType { return name(actual) == name(expected) || s.possible(name(expected),name(actual)) }
+    subtype(s,actual.children[0],expected.children[0])
+}
+
+fn compatible(s: Schema, n: graphql.Node, parent: graphql.Node) -> bool {
+    for f in parent.children {
+        if f.role != .Fields { continue }
+        let .Some(g) = member(n,.Fields,name(f)) else { return false }
+        let .Some(a) = child(g,.Type) else { return false }
+        let .Some(b) = child(f,.Type) else { return false }
+        if !subtype(s,a,b) { return false }
+        for arg in f.children {
+            if arg.role != .Arguments { continue }
+            let .Some(other) = member(g,.Arguments,name(arg)) else { return false }
+            if type_text(arg) != type_text(other) { return false }
+        }
+        for arg in g.children {
+            if arg.role == .Arguments && type_text(arg).ends_with("!") && child(arg,.DefaultValue).is_none() && member(f,.Arguments,name(arg)).is_none() { return false }
+        }
+    }
+    true
+}
+
+// Eliminate inputs whose required singular dependencies have all been resolved.
+fn input_cycle(s: Schema) -> Option<view graphql.Node> {
+    let ready = Set.new<str>()
+    while true {
+        let before = ready.len()
+        for n in s.definitions {
+            if n.kind != .InputObjectTypeDefinition || ready.contains(name(n)) { continue }
+            let blocked = false
+            for f in n.children {
+                if f.role != .Fields { continue }
+                let t = type_text(f)
+                if !t.ends_with("!") || t.starts_with("[") { continue }
+                let .Some(target) = s.definition(type_name(f)) else { continue }
+                if target.kind == .InputObjectTypeDefinition && !ready.contains(name(target)) { blocked = true }
+            }
+            if !blocked { let _added = ready.insert(name(n)) }
+        }
+        if before == ready.len() { break }
+    }
+    for i in 0..s.definitions.len() {
+        let n = s.definitions[i]
+        if n.kind == .InputObjectTypeDefinition && !ready.contains(name(n)) { return s.definitions.get_view(i) }
+    }
+    .None
+}
+
+fn valid_ref(s: Schema, f: graphql.Node, input: bool) -> bool {
+    let .Some(t) = s.definition(type_name(f)) else { return false }
+    if t.kind == .ScalarTypeDefinition || t.kind == .EnumTypeDefinition { return true }
+    if input { return t.kind == .InputObjectTypeDefinition }
+    t.kind == .ObjectTypeDefinition || t.kind == .UnionTypeDefinition || t.kind == .InterfaceTypeDefinition
+}
+
+fn validate_schema(s: Schema,text: str) -> Option<Problem> {
+    if !s.roots.contains("query") { return .Some(Problem { message: "Missing query root" }) }
+    let roots = Set.new<str>()
+    for op in s.roots.keys_view() {
+        let .Some(key) = s.roots.lookup(op) else { continue }
+        let .Some(t) = s.definition(key) else { return .Some(Problem { message: "Unknown root $key" }) }
+        if t.kind != .ObjectTypeDefinition || !roots.insert(key.clone()) { return .Some(problem(text,t,"Invalid root $key")) }
+    }
+    for n in s.definitions {
+        let seen = Set.new<str>()
+        for f in n.children {
+            if f.role == .Fields || f.role == .Values || f.role == .Arguments || f.role == .Types || f.role == .Interfaces {
+                if !seen.insert("${f.role}.${name(f)}") { return .Some(problem(text,f,"Duplicate member ${name(f)}")) }
+            }
+            if f.role == .Types || f.role == .Interfaces {
+                let .Some(t) = s.definition(name(f)) else { return .Some(problem(text,f,"Unknown type ${name(f)}")) }
+                if f.role == .Types && t.kind != .ObjectTypeDefinition { return .Some(problem(text,f,"Invalid union member")) }
+                if f.role == .Interfaces && (t.kind != .InterfaceTypeDefinition || name(t) == name(n) || !compatible(s,n,t)) {
+                    return .Some(problem(text,f,"Incompatible interface ${name(f)}"))
+                }
+            }
+            if f.role != .Fields && f.role != .Arguments { continue }
+            if !valid_ref(s,f,f.kind == .InputValueDefinition) { return .Some(problem(text,f,"Invalid type ${type_name(f)}")) }
+            let args = Set.new<str>()
+            for arg in f.children {
+                if arg.role == .Arguments && (!args.insert(name(arg)) || !valid_ref(s,arg,true)) {
+                    return .Some(problem(text,arg,"Invalid argument ${name(arg)}"))
+                }
+            }
+        }
+    }
+    if input_cycle(s) is .Some(n) { return .Some(problem(text,n,"Required input cycle involving ${name(n)}")) }
+    .None
+}

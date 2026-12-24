@@ -1,0 +1,121 @@
+namespace graphql_server
+
+pub struct Variables { values: Map<str,graphql.Node> = Map.new<str,graphql.Node>() }
+
+fn no_custom(key: str, v: graphql.Node, mode: Conversion) -> Result<graphql.Node,Problem> {
+    .Err(Problem { message: "No conversion for $key" })
+}
+
+fn required(d: graphql.Node) -> bool {
+    type_text(d).ends_with("!") && child(d,.DefaultValue).is_none()
+}
+
+fn var_def(op: graphql.Node, key: str) -> Option<view graphql.Node> {
+    for i in 0..op.children.len() {
+        let d = op.children[i]
+        if child(d,.Variable) is .Some(v) && name(v) == key { return op.children.get_view(i) }
+    }
+    .None
+}
+
+fn allowed_type(a: graphql.Node,b: graphql.Node,relax: bool) -> bool {
+    if a.kind == .NonNullType && b.kind != .NonNullType { return allowed_type(a.children[0],b,false) }
+    if b.kind == .NonNullType && a.kind != .NonNullType { return relax && allowed_type(a,b.children[0],false) }
+    if a.kind != b.kind { return false }
+    if a.kind == .NamedType { return name(a) == name(b) }
+    allowed_type(a.children[0],b.children[0],false)
+}
+
+priv fn coerce(s: Schema,t: graphql.Node,v: graphql.Node,op: graphql.Node,vars: Variables,checking: bool,relax: bool,depth: u64) -> graphql.Node fails { Problem } {
+    if depth > 128 { fail Problem { message: "Input depth exceeded" } }
+    if v.kind == .Variable {
+        let key = name(v)
+        if checking {
+            let .Some(d) = var_def(op,key) else { fail Problem { message: "Undefined variable $key" } }
+            let .Some(a) = child(d,.Type) else { fail Problem { message: "Missing variable type" } }
+            let has_default = if child(d,.DefaultValue) is .Some(x) { x.kind != .NullValue } else { false }
+            if !allowed_type(a,t,relax || has_default) { fail Problem { message: "Invalid variable position $key" } }
+            return v.clone()
+        }
+        let .Some(x) = vars.values.get_view(key) else { fail Problem { message: "Missing variable $key" } }
+        if t.kind == .NonNullType && x.kind == .NullValue { fail Problem { message: "Unexpected null" } }
+        return x.to_owned()
+    }
+    if t.kind == .NonNullType {
+        if v.kind == .NullValue { fail Problem { message: "Expected non-null input" } }
+        return coerce(s,t.children[0],v,op,vars,checking,false,depth+1)?
+    }
+    if v.kind == .NullValue { return v.clone() }
+    if t.kind == .ListType {
+        let list = graphql.Node { kind: .ListValue }
+        if v.kind == .ListValue {
+            for item in v.children { list.children.push(coerce(s,t.children[0],item,op,vars,checking,false,depth+1)?) }
+        } else { list.children.push(coerce(s,t.children[0],v,op,vars,checking,false,depth+1)?) }
+        return list
+    }
+    let key = name(t)
+    let .Some(d) = s.definition(key) else { fail Problem { message: "Unknown input $key" } }
+    if d.kind == .EnumTypeDefinition && (v.kind == .EnumValue || (!checking && v.kind == .StringValue)) && member(d,.Values,v.value).is_some() {
+        return graphql.Node { kind: .EnumValue, value: v.value.clone() }
+    }
+    if d.kind == .InputObjectTypeDefinition && v.kind == .ObjectValue {
+        let fields = inputs(s,d,v,.Fields,op,vars,checking,depth+1)?
+        let obj = graphql.Node { kind: .ObjectValue }
+        for k in fields.values.keys_view() {
+            let .Some(x) = fields.values.get_view(k) else { continue }
+            let f = graphql.Node { kind: .ObjectField,role: .Fields }
+            f.children.push(graphql.Node { kind: .Name, role: .Name, value: k.clone() })
+            let val = x.to_owned()
+            val.role = .Value
+            f.children.push(move val)
+            obj.children.push(move f)
+        }
+        if member(d,.Directives,"oneOf").is_some() && (obj.children.len() != 1 || obj.children[0].children[1].kind == .NullValue) { fail Problem { message: "OneOf requires one non-null field" } }
+        return obj
+    }
+    if d.kind == .ScalarTypeDefinition {
+        let .Ok(x) = scalar(key,v,if checking { .Literal } else { .Input },no_custom) else { fail Problem { message: "Invalid scalar $key" } }
+        return x
+    }
+    fail Problem { message: "Invalid input for $key" }
+}
+
+fn inputs(s: Schema,d: graphql.Node,n: graphql.Node,role: graphql.Role,op: graphql.Node,vars: Variables,checking: bool,depth: u64) -> Variables fails { Problem } {
+    let output = Variables {}
+    let seen = Set.new<str>()
+    for a in n.children {
+        if a.role != role { continue }
+        let key = name(a)
+        if !seen.insert(key.clone()) { fail Problem { message: "Duplicate input $key" } }
+        let .Some(def) = member(d,role,key) else { fail Problem { message: "Unknown input $key" } }
+        let .Some(t) = child(def,.Type) else { fail Problem { message: "Missing type" } }
+        let .Some(v) = child(a,.Value) else { fail Problem { message: "Missing value" } }
+        if !checking && v.kind == .Variable && !vars.values.contains(name(v)) { continue }
+        output.values.insert(key.clone(),coerce(s,t,v,op,vars,checking,child(def,.DefaultValue).is_some(),depth+1)?)
+    }
+    for def in d.children {
+        if def.role != role || output.values.contains(name(def)) { continue }
+        if required(def) { fail Problem { message: "Missing required input ${name(def)}" } }
+        if child(def,.DefaultValue) is .Some(v) {
+            let .Some(t) = child(def,.Type) else { fail Problem { message: "Missing type" } }
+            output.values.insert(name(def),coerce(s,t,v,op,vars,checking,false,depth+1)?)
+        }
+    }
+    output
+}
+
+pub fn variables(s: Schema,op: graphql.Node,raw: Variables) -> Variables fails { Problem } {
+    let output = Variables {}
+    for d in op.children {
+        if d.role != .VariableDefinitions { continue }
+        let .Some(v) = child(d,.Variable) else { fail Problem { message: "Missing variable" } }
+        let .Some(t) = child(d,.Type) else { fail Problem { message: "Missing type" } }
+        let key = name(v)
+        if raw.values.get_view(key) is .Some(x) {
+            output.values.insert(key.clone(),coerce(s,t,x,op,Variables {},false,false,0)?)
+        } else if child(d,.DefaultValue) is .Some(x) {
+            output.values.insert(key.clone(),coerce(s,t,x,op,Variables {},true,false,0)?)
+        } else if required(d) { fail Problem { message: "Missing variable $key" } }
+    }
+    output
+}

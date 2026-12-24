@@ -1,0 +1,117 @@
+namespace graphql_server
+
+test "isolated response store" {
+    let stores = Stores {}
+    let req = Request { query: "{ viewer { name } }",partition: "alice" }
+    let key = cache_key(req,"doc")
+    save(mut stores.responses,key,Cached { data: "{}",created: 1 },1)
+    assert cached_data(stores,key,5,5).is_some()
+    assert cached_data(stores,key,6,5).is_none()
+    req.partition = "bob"
+    assert cached_data(stores,cache_key(req,"doc"),5,5).is_none()
+    save(mut stores.responses,"other",Cached { data: "{}",created: 2 },1)
+    assert stores.responses.len() == 1 && !stores.responses.contains(key)
+}
+
+fn apq(id: str) -> Variables {
+    let extra = Variables {}
+    let info = object_value("")
+    put(mut info,"version",graphql.Node { kind: .IntValue,value: "1" })
+    put(mut info,"sha256Hash",string_value(id))
+    extra.values.insert("persistedQuery",move info)
+    extra
+}
+
+test "persisted operations" {
+    let .Ok(srv) = server(Config { schema: .Some(sample_schema()?),cache: CacheOptions { persisted: 1 } },Plain {}) else { assert false
+        return }
+    start(mut srv)?
+    let spy = Spy {}
+    let source = "{ viewer { name } }"
+    let hash = digest(source)
+    let req = Request { query: "",extensions: apq(hash) }
+    assert response_json(execute_operation(mut srv,req,"Ada",mut spy)).contains("PERSISTED_QUERY_NOT_FOUND")
+    req.query = "{ strict }"
+    assert execute_operation(mut srv,req,"Ada",mut spy).data.is_none() && spy.calls.is_empty()
+    req.query = source.clone()
+    assert execute_operation(mut srv,req,"Ada",mut spy).data.is_some()
+    req.query = ""
+    assert execute_operation(mut srv,req,"Bob",mut spy).data is .Some("{\"viewer\":{\"name\":\"Bob\"}}")
+    srv.config.cache.registered_only = true
+    assert execute_operation(mut srv,req,"Bob",mut spy).data.is_none()
+    req.extensions = apq(digest("{ numbers }"))
+    req.query = "{ numbers }"
+    assert execute_operation(mut srv,req,"",mut spy).data.is_none()
+    assert register(mut srv,source)? == hash
+}
+
+test "document and response cache" {
+    let opts = CacheOptions { documents: 2,responses: 2,ttl: 10,telemetry: true }
+    let .Ok(srv) = server(Config { schema: .Some(sample_schema()?),cache: opts,plugins: ["trace"] },Recorder {}) else { assert false
+        return }
+    start(mut srv)?
+    let spy = Spy {}
+    let req = Request { query: "{ viewer { name } }",partition: "alice",now: 1 }
+    let a = execute_operation(mut srv,req,"Ada",mut spy)
+    let b = execute_operation(mut srv,req,"Ada",mut spy)
+    assert a.data == b.data && spy.calls.len() == 2 && srv.stores.metrics.hits == 1
+    assert a.extensions.lookup("trace") != b.extensions.lookup("trace")
+    req.partition = "bob"
+    assert execute_operation(mut srv,req,"Bob",mut spy).data is .Some("{\"viewer\":{\"name\":\"Bob\"}}")
+    assert spy.calls.len() == 4
+    req.now = 12
+    let _expired = execute_operation(mut srv,req,"Bob",mut spy)
+    assert spy.calls.len() == 6
+    srv.config.cache.generation += 1
+    let _policy = execute_operation(mut srv,req,"Bob",mut spy)
+    assert srv.stores.metrics.misses == 2 && spy.calls.len() == 8
+    let _write = execute_operation(mut srv,Request { query: "mutation { write }" },"",mut spy)
+    assert srv.stores.responses.len() == 0
+    srv.schema = sample_schema()?
+    let .Ok(other) = compile_schema("type Query { id: ID }") else { assert false
+        return }
+    srv.schema = move other
+    assert execute_operation(mut srv,req,"Bob",mut spy).data.is_none()
+    assert srv.stores.metrics.failures == 1 && srv.stores.metrics.in_flight == 0
+}
+
+test "trace and fresh inputs" {
+    let .Ok(srv) = server(Config { schema: .Some(sample_schema()?),cache: CacheOptions { documents: 1,telemetry: true } },Plain {}) else { assert false
+        return }
+    start(mut srv)?
+    let spy = Spy {}
+    let req = Request { query: "query Q($$hide:Boolean!){viewer @skip(if:$$hide){name}}" }
+    req.variables.values.insert("hide",boolean_value(true))
+    assert execute_operation(mut srv,req,"secret",mut spy).data is .Some("{}")
+    req.variables.values.insert("hide",boolean_value(false))
+    assert execute_operation(mut srv,req,"secret",mut spy).data.is_some()
+    assert srv.stores.metrics.hits == 1 && spy.calls.len() == 2
+    let _bad = execute_operation(mut srv,Request { query: "mutation { bad }" },"secret",mut spy)
+    let fields = 0u64
+    let requests = 0u64
+    for span in srv.stores.last_trace {
+        if span.stage == .Field { fields += 1 }
+        if span.stage == .Request { requests += 1 }
+    }
+    assert fields == 1 && requests == 1
+}
+
+fn cache_bench(mut b: std.perf.Bencher,capacity: u64,cold: bool) -> u64 {
+    let .Ok(srv) = server(Config { sdl: .Some("type Query { viewer: User } type User { name: String }"),cache: CacheOptions { documents: capacity,responses: capacity,ttl: 10 } },Plain {}) else { return 0 }
+    let ok = try start(mut srv)
+    if ok.is_err() { return 0 }
+    let spy = Spy {}
+    let req = Request { query: "{ viewer { name } }",partition: "user" }
+    let total = 0u64
+    while b.step() {
+        if cold { srv.config.cache.generation += 1 }
+        let r = execute_operation(mut srv,req,"Ada",mut spy)
+        if r.data is .Some(data) { total += data.len() }
+        spy.calls.clear()
+    }
+    total
+}
+
+pub fn bench_cache_cold(mut b: std.perf.Bencher) -> u64 { cache_bench(mut b,1,true) }
+pub fn bench_cache_warm(mut b: std.perf.Bencher) -> u64 { cache_bench(mut b,1,false) }
+pub fn bench_cache_disabled(mut b: std.perf.Bencher) -> u64 { cache_bench(mut b,0,false) }

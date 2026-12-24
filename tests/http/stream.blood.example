@@ -1,0 +1,76 @@
+namespace client
+
+struct Host { live: Set<str> = Set.new<str>(), disconnected: u64 = 0 }
+
+impl graphql_server_http.Operations for Host {
+    fn authenticate(mut host: Self,payload: std.json.Value) -> bool { payload.kind() == .Object }
+    fn subscribe(mut host: Self,id: str,request: graphql_server.Request) -> bool {
+        request.query.starts_with("subscription") && host.live.insert(id.clone())
+    }
+    fn cancel(mut host: Self,id: str) { assert host.live.remove(id) }
+}
+
+impl graphql_server_http.StreamOwner for Host {
+    fn open(mut owner: Self,id: http.ConnId,req: http.WireRequest,rx: [u8]) -> bool { owner.live.insert("${id.slot}") }
+    fn disconnect(mut owner: Self,id: http.ConnId,reason: http.StreamCloseReason) {
+        if owner.live.remove("${id.slot}") { owner.disconnected += 1 }
+    }
+    fn upgraded(mut owner: Self,id: http.ConnId,fd: i32,move buffered: std.bytes.Bytes) { owner.disconnected += 1 }
+}
+
+fn send(mut ws: graphql_server_http.Socket,mut host: Host,text: str) -> http.WsFrame {
+    let input = http.ws_encode_frame(true,1,std.bytes.of_str(text),.Some([1,2,3,4]))
+    let tx = std.bytes.Bytes.new()
+    let count = graphql_server_http.receive(mut ws,mut host,input.view_of(),mut tx,0)
+    assert count == input.len()
+    if http.ws_decode_frame(tx.view_of(),4096) is .Frame { frame,consumed } { return frame.clone() }
+    http.WsFrame { fin: true,opcode: 0,payload: [] }
+}
+
+test "consumer http websocket" {
+    let host = Host {}
+    let ws = graphql_server_http.Socket { deadline: 10 }
+    let a = "{\"type\":\"subscribe\",\"id\":\"a\",\"payload\":{\"query\":\"subscription { count }\"}}"
+    let b = a.replace("\"a\"","\"b\"")
+    let early = graphql_server_http.Socket { deadline: 10 }
+    let close = send(mut early,mut host,a)
+    assert close.opcode == 8 && close.payload == [17u8,49u8]
+    let ack = send(mut ws,mut host,"{\"type\":\"connection_init\",\"payload\":{}}")
+    assert std.text.from_utf8(ack.payload)? == "{\"type\":\"connection_ack\"}"
+    assert send(mut ws,mut host,"{\"type\":\"ping\"}").opcode == 1
+    assert send(mut ws,mut host,a).opcode == 0
+    assert send(mut ws,mut host,b).opcode == 0
+    assert host.live.len() == 2
+    let tx = std.bytes.Bytes.new()
+    graphql_server_http.deliver(mut ws,mut host,mut tx,"a",.Complete)
+    assert !host.live.contains("a") && host.live.contains("b")
+    tx.clear()
+    graphql_server_http.deliver(mut ws,mut host,mut tx,"b",.Next { body: "{\"data\":{}}" })
+    assert tx.len() > 0 && ws.active.len() == 1
+    graphql_server_http.disconnect(mut ws,mut host)
+    assert host.live.len() == 0
+    let late = graphql_server_http.Socket { deadline: 5 }
+    tx.clear()
+    graphql_server_http.tick(mut late,mut host,mut tx,5)
+    assert late.closed && tx.len() == 4
+}
+
+test "consumer http stream" {
+    let tx = std.bytes.Bytes.new()
+    assert graphql_server_http.sse(mut tx,.Next { body: "1" })
+    assert graphql_server_http.sse(mut tx,.Next { body: "2" })
+    assert !graphql_server_http.sse(mut tx,.Complete)
+    let data = tx.to_str()?
+    assert data.find("data: 1")? < data.find("data: 2")?
+    assert data.find("data: 2")? < data.find("event: complete")?
+    let h = graphql_server_http.StreamHandler<Host> { owner: Host {} }
+    let raw = std.bytes.of_str("GET /graphql HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let head = http.parse_head(raw,raw.len())?
+    let id = http.ConnId { slot: 1,gen: 1 }
+    let req = http.WireRequest { head,body: std.bytes.Span { off: 0,len: 0 } }
+    tx.clear()
+    assert h.handle(id,req,raw,[],false,mut tx) is .StartSse { .. }
+    assert tx.to_str()?.contains("text/event-stream")
+    h.on_stream_close(id,.PeerClosed)
+    assert h.owner.disconnected == 1 && h.owner.live.len() == 0
+}
