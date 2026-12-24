@@ -1,0 +1,39 @@
+namespace graphql_server
+
+test "named operation and SDL" {
+    let opts = graphql.Options { max_bytes: 128, max_tokens: 32, max_comments: 2, max_depth: 4 }
+    let .Ok(query) = graphql.parse_with("query Viewer { me }", opts) else { assert false
+        return }
+    let .Ok(schema) = graphql.parse_with("type Query { me: ID }", opts) else { assert false
+        return }
+    assert query.root.children[0].kind == graphql.Kind.OperationDefinition
+    assert schema.root.children[0].kind == graphql.Kind.ObjectTypeDefinition
+    assert query.root.children[0].children[0].value == "Viewer"
+    assert schema.root.children[0].children[0].value == "Query"
+}
+
+test "multiline syntax diagnostic" {
+    let .Err(err) = graphql.parse_with("{\n  !}", graphql.Options {
+        source: "request", max_bytes: 128, max_tokens: 32, max_comments: 2, max_depth: 4
+    }) else { assert false
+        return }
+    assert err.source == "request"
+    assert err.kind == graphql.ErrorKind.Syntax
+    assert err.position.line == 2
+    assert err.position.column == 3
+}
+
+test "inclusive parser budgets" {
+    let opts = graphql.Options { max_bytes: 8, max_tokens: 3, max_comments: 1, max_depth: 1 }
+    assert graphql.parse_with("#abc\n{x}", opts).is_ok()
+    for source in ["#abcd\n{x}", "{x y}", "#\n#\n{x}"] {
+        let .Err(err) = graphql.parse_with(source, opts) else { assert false
+            return }
+        assert err.kind == graphql.ErrorKind.Limit
+    }
+    let depth = graphql.Options { max_bytes: 8, max_tokens: 6, max_comments: 1, max_depth: 1 }
+    assert graphql.parse_with("{x}", depth).is_ok()
+    let .Err(err) = graphql.parse_with("{x{y}}", depth) else { assert false
+        return }
+    assert err.kind == graphql.ErrorKind.Limit
+}

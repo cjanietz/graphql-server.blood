@@ -1,0 +1,74 @@
+namespace client
+
+struct Service { value: u64 }
+struct Context { allowed: bool }
+enum Failure { Denied }
+
+fn read_value(service: Service, ctx: Context) -> Result<u64, Failure> {
+    if !ctx.allowed { return .Err(.Denied) }
+    .Ok(service.value)
+}
+
+fn callback(service: Service, ctx: Context, resolve: (Service, Context) -> Result<u64, Failure>) -> Result<u64, Failure> {
+    resolve(service, ctx)
+}
+
+trait Resolver {
+    fn resolve(service: Self, ctx: Context) -> Result<u64, Failure>
+}
+
+impl Resolver for Service {
+    fn resolve(service: Self, ctx: Context) -> Result<u64, Failure> {
+        read_value(service, ctx)
+    }
+}
+
+fn dispatch<R: Resolver>(service: R, ctx: Context) -> Result<u64, Failure> {
+    service.resolve(ctx)
+}
+
+test "consumer resolver" {
+    let service = Service { value: 42 }
+    let yes = Context { allowed: true }
+    let no = Context { allowed: false }
+    assert callback(service, yes, read_value) is .Ok(42)
+    assert callback(service, no, read_value).is_err()
+    assert dispatch(service, yes) is .Ok(42)
+    assert dispatch(service, no).is_err()
+}
+
+fn timed(service: Service, ctx: Context) -> Result<u64, Failure> needs { std.sys.Clock } {
+    let _now = std.sys.Clock.now()
+    read_value(service, ctx)
+}
+
+test "consumer effects" {
+    let service = Service { value: 42 }
+    let ctx = Context { allowed: true }
+    provide { std.sys.Clock.Fixed } {
+        assert callback(service, ctx, timed) is .Ok(42)
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        let (left, right) = all { dispatch(service, ctx), dispatch(service, ctx) }
+        assert left is .Ok(42)
+        assert right is .Ok(42)
+    }
+}
+
+struct RequestState { trace: u64 = 0 }
+
+fn request(id: u64, start: (mut RequestState) -> (), finish: (mut RequestState) -> ()) -> u64 {
+    let state = RequestState {}
+    start(mut state)
+    state.trace = state.trace * 10 + id
+    finish(mut state)
+    state.trace
+}
+
+fn started(mut state: RequestState) { state.trace = state.trace * 10 + 1 }
+fn finished(mut state: RequestState) { state.trace = state.trace * 10 + 2 }
+
+test "consumer lifecycle" {
+    assert request(3, started, finished) == 132
+    assert request(4, started, finished) == 142
+}

@@ -1,0 +1,5 @@
+namespace graphql_server
+
+pub fn version() -> str {
+    "0.1.0"
+}

@@ -1,0 +1,11 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "graphql"
+      url: "https://github.com/cjanietz/graphql.blood.git"
+      version: "0.1.0"
+      commit: "95299a033f2f51950d8b1d82413a66bfbc24420e"
+      hash: "blake3:cb4e2d7f51ac90ec0eace505c894a1e32e96e1a8fae6532061c36b13e8e6f2fe"
+    }
+  ]
+}

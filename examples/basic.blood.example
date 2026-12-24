@@ -1,0 +1,5 @@
+namespace client
+
+test "consumer version" {
+    assert graphql_server.version() == "0.1.0"
+}

@@ -1,0 +1,30 @@
+namespace client
+
+struct Adapter { reply: http.PreparedReply }
+
+impl http.Handler for Adapter {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.reply.write(mut tx, date, close, if req.head.method is .Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full })
+    }
+}
+
+fn adapter() -> Adapter {
+    let body = std.bytes.Bytes.new()
+    body.push_str(graphql_server.version())
+    Adapter { reply: http.PreparedReply.new(200, "text/plain", move body) }
+}
+
+pub fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let handler = adapter()
+    http.serve_handler(listener, mut handler, http.Config {}, 128)?
+}
+
+test "consumer http" {
+    let handler = adapter()
+    let output = std.bytes.Bytes.new()
+    handler.reply.write(mut output, [], false, .Full)
+    assert std.text.ends_with(output.into_str_lossy(), "\r\n\r\n0.1.0")
+}
