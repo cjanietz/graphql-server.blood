@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
-dir=$(mktemp -d)
+dir=$(mktemp -d "${TMPDIR:-/tmp}/graphql-server.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
 mkdir "$dir/graphql_server" "$dir/client"
 cp ./*.blood "$dir/graphql_server/"
@@ -13,25 +13,31 @@ cp tests/http/handler.blood.example "$dir/client/handler.blood"
 cp tests/http/stream.blood.example "$dir/client/stream_tests.blood"
 cp tests/http/workspace.blood.example "$dir/workspace.blood"
 cd "$dir"
+sh "$root/tests/toolchain.sh"
 case "${1:-test}" in
-    lock) blood pkg lock; cp package.lock "$root/tests/http/package.lock" ;;
+    lock)
+        blood pkg lock
+        python3 "$root/tests/check-lock.py" http
+        cp package.lock "$root/tests/http/package.lock"
+        ;;
     fetch)
         cp "$root/tests/http/package.lock" .
+        python3 "$root/tests/check-lock.py" http
         blood pkg fetch
-        mkdir -p "$root/.blood/http"
-        cp -R .blood/pkgs "$root/.blood/http/"
+        cmp package.lock "$root/tests/http/package.lock"
         ;;
-    test)
+    check-lock|test)
         cp "$root/tests/http/package.lock" .
-        mkdir .blood
-        cp -R "$root/.blood/http/pkgs" .blood/
+        export BLOOD_OFFLINE=1 BLOOD_GIT=/usr/bin/false BLOOD_NO_VERDICT_CACHE=1
+        python3 "$root/tests/check-lock.py" http
         blood pkg lock --offline
         cmp package.lock "$root/tests/http/package.lock"
-        blood check
-        blood test -k 'consumer http' >results || { cat results; exit 1; }
+        if [ "${1:-test}" = check-lock ]; then exit 0; fi
+        blood --frozen check
+        blood --frozen test -k 'consumer http' >results || { cat results; exit 1; }
         cat results
-        grep -q 'passed=4 ' results
-        blood build client.main -o "$dir/server"
+        grep -q 'executed=4 passed=4 failed=0 skipped=0 refused=0' results
+        blood --frozen build client.main -o "$dir/server"
         python3 "$root/tests/http/loopback.py" "$dir/server"
         ;;
     *) exit 2 ;;

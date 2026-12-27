@@ -2,20 +2,28 @@
 
 ## Run the example from GitHub
 
-Blood 0.0.20 can select a Git subdirectory with `--path=http`, but it requires
-the adapter's workspace dependency to be in another subdirectory. This
-repository places the core at its root. Use one checkout for both packages.
+Use one checkout for both 0.1.1 packages. On Blood 0.0.25, adding
+`graphql_server_http` with `--path=http` requires a root `workspace.blood`
+to resolve its `graphql_server` dependency. The repository root is the core
+package. The example stages both as named members of the client workspace.
 
 ```sh
-git clone https://github.com/cjanietz/graphql-server.blood.git
+git clone --branch v0.1.1 --single-branch https://github.com/cjanietz/graphql-server.blood.git
 cd graphql-server.blood
 git rev-parse HEAD
+```
+
+Follow [the setup steps](development.md#isolate-blood-0025) for Blood 0.0.25,
+its matching standard store, Clang 16+ and Python 3. In that shell run
+
+```sh
+python3 tests/check-lock.py core
+blood pkg fetch
 sh tests/http.sh fetch
 sh tests/http.sh test
 ```
 
-With Blood 0.0.20, its matching std-store, Clang 16+ and Python 3, this runs
-four consumer tests and starts a temporary server on 127.0.0.1. The
+This runs four consumer tests and starts a temporary server on 127.0.0.1. The
 [loopback check](../tests/http/loopback.py) posts `{"query":"{ hello }"}`
 to `/api/graphql` with `Authorization: Bearer demo` and expects HTTP 200
 and `{"data":{"hello":"Ada"}}`. The script stops the server on exit.
@@ -24,11 +32,11 @@ and `{"data":{"hello":"Ada"}}`. The script stops the server on exit.
 
 Record the printed commit and check out that revision before updating both
 packages. The [runner](../tests/http.sh) builds a temporary workspace.
-To keep it, run these commands from the same checkout with a new destination.
+To build it manually, run these commands from the same checkout.
 
 ```sh
-dest=../greeting-workspace
-mkdir "$dest" "$dest/client" "$dest/graphql_server" "$dest/graphql_server_http"
+dest=$(mktemp -d "${TMPDIR:-/tmp}/greeting-workspace.XXXXXXXX")
+mkdir "$dest/client" "$dest/graphql_server" "$dest/graphql_server_http"
 cp ./*.blood "$dest/graphql_server/"
 cp http/*.blood "$dest/graphql_server_http/"
 cp tests/http/workspace.blood.example "$dest/workspace.blood"
@@ -37,7 +45,7 @@ cp tests/http/handler.blood.example "$dest/client/handler.blood"
 cp tests/http/package.lock "$dest/package.lock"
 cd "$dest"
 blood pkg fetch
-blood build client.main -o server
+blood --frozen build client.main -o server
 ./server 8080
 ```
 
@@ -52,7 +60,9 @@ Replace the demo identity provider before serving real traffic. The
 [client manifest](../tests/http/package.blood.example) grants Clock, Fs,
 Net, Process, Random and Scheduler to the adapter and native HTTP. The
 [workspace](../tests/http/workspace.blood.example) grants Clock to schedule,
-Fs to tls and Fs and Net to tls.io. The core retains empty grants.
+Fs to tls and Fs and Net to tls.io. The core, parser and native HTML
+dependency require no grants. Stop the example with Ctrl-C. The setup shell
+cleans up its temporary workspace on exit.
 
 ## Blood HTTP adapter and routing integration
 

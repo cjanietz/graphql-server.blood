@@ -13,21 +13,35 @@ permissions:
 jobs:
   verify:
     runs-on: macos-15
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_TOOLCHAIN_AUTO: '0'
+      BLOOD_JOBS: '2'
+      BLOOD_THREADS: '2'
+      BLOOD_CACHE_MAX_GB: '2'
+      BLOOD_NO_VERDICT_CACHE: '1'
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.20 for Apple silicon
+      - name: Install Blood 0.0.25 for Apple silicon
         env:
-          SHA256: 37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92
+          SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
         run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 "https://anoma.ly/release/blood/files/$SHA256/blood-0.0.20-macos-arm64.tar.gz" -o blood.tar.gz
+          test "$(uname -m)" = arm64
+          run=$(mktemp -d "$RUNNER_TEMP/graphql-server.XXXXXXXX")
+          cd "$run"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz" -o blood.tar.gz
           echo "$SHA256  blood.tar.gz" | shasum -a 256 -c -
-          mkdir toolchain
+          mkdir toolchain cache tmp
           tar -xzf blood.tar.gz -C toolchain
-          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
-      - run: blood -V
+          echo "$run/toolchain" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$run/toolchain/std-store" >> "$GITHUB_ENV"
+          echo "BLOOD_CACHE_DIR=$run/cache" >> "$GITHUB_ENV"
+          echo "TMPDIR=$run/tmp" >> "$GITHUB_ENV"
+      - name: Verify the selected compiler and standard store
+        run: sh tests/toolchain.sh --probe
       - name: Fetch locked dependencies
         run: |
+          python3 tests/check-lock.py core
           blood pkg fetch
           sh tests/http.sh fetch
           git diff --exit-code -- package.lock tests/http/package.lock
@@ -38,7 +52,7 @@ jobs:
         run: sh tests/git-consumer.sh "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
       - name: Address sanitizer
         if: github.event_name == 'schedule'
-        run: blood test --asan
+        run: blood --frozen test --asan
       - name: Undefined behavior sanitizer
         if: github.event_name == 'schedule' && !cancelled()
-        run: blood test --ubsan
+        run: blood --frozen test --ubsan

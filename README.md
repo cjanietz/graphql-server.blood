@@ -6,11 +6,12 @@ shares the core's version and lives in the same repository.
 
 ## Install from GitHub
 
-Use Blood 0.0.20 with its matching std-store and Clang 16 or newer.
-From a client package, run
+Use Blood **0.0.25** with the standard store from the same archive and
+Clang 16 or newer. The [setup guide](docs/development.md#isolate-blood-0025)
+shows how to select them in an isolated shell. From a client package, run
 
 ```sh
-blood pkg add github:cjanietz/graphql-server.blood --name=graphql_server --branch=main
+blood pkg add github:cjanietz/graphql-server.blood --name=graphql_server --tag=v0.1.1
 blood pkg lock
 ```
 
@@ -21,7 +22,7 @@ above, then save the [query example](examples/query.blood.example) as
 `query_tests.blood` in that directory.
 
 ```sh
-blood test -k 'consumer greeting'
+blood --frozen test -k 'consumer greeting'
 ```
 
 The example resolves `{ hello }` against `type Query { hello: String! }`
@@ -32,14 +33,17 @@ for the next steps.
 
 ## Develop locally
 
-From the repository root run
+In the [isolated shell](docs/development.md) with Python 3, run these
+commands from the repository root.
 
 ```sh
+python3 tests/check-lock.py core
 blood pkg fetch
 sh tests/consumer.sh
 ```
 
-The [basic example](examples/basic.blood.example) runs in a separate package and checks that `graphql_server.version()` returns `"0.1.0"` without requiring any grants.
+The [basic example](examples/basic.blood.example) checks that
+`graphql_server.version()` returns `"0.1.1"` without requiring any grants.
 
 See [development](docs/development.md) for setup and local Git exclusions.
 

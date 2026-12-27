@@ -1,12 +1,12 @@
 Package {
     name: "graphql_server"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [
         Dep {
             name: "graphql"
             source: .Git {
                 url: "https://github.com/cjanietz/graphql.blood.git"
-                rev: "95299a033f2f51950d8b1d82413a66bfbc24420e"
+                rev: "30fbbfd4ea0c5a1f53e56c1f64cb845a2b76735c"
             }
             caps: []
         }

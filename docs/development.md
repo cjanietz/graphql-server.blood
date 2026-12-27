@@ -1,6 +1,103 @@
 # Development
 
-Run `sh tests/consumer.sh` from the root to compile the basic example in a temporary workspace. The script removes the workspace on exit.
+## Isolate Blood 0.0.25
+
+Use exactly [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+with the standard store and migration data in its archive. Install Clang 16 or
+newer, Git and Python 3. Start a child shell with `sh` at the checkout root.
+Choose an absolute `TMPDIR` outside all checkouts on a volume with room for
+the compiler, packages and build outputs.
+
+On Apple silicon run the following in that shell. For another platform use
+the archive and SHA-256 published for that platform in the same release.
+
+```sh
+set -eu
+umask 077
+run=$(mktemp -d "${TMPDIR:-/tmp}/graphql-server.XXXXXXXX")
+trap 'rm -rf "$run"' EXIT
+mkdir "$run/dist" "$run/cache" "$run/tmp"
+archive=blood-0.0.25-macos-arm64.tar.gz
+sha=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive" -o "$run/$archive"
+printf '%s  %s\n' "$sha" "$run/$archive" | shasum -a 256 -c -
+tar -xzf "$run/$archive" -C "$run/dist"
+
+unset BLOOD_TOOLCHAIN_ACTIVE BLOOD_TOOLCHAIN_REPO BLOOD_RELEASE_REPO BLOOD_STD_SNAPSHOT
+unset BLOOD_PKG_OFFICIAL_REPO BLOOD_PKG_ALLOW_LOCAL BLOOD_GIT BLOOD_OFFLINE
+unset BLOOD_PKG_CACHE BLOOD_OBJ_CACHE BLOOD_DB BLOOD_JOBSERVER BLOOD_JOBSERVER_SLOTS
+export PATH="$run/dist:$PATH" TMPDIR="$run/tmp"
+export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_STD_STORE="$run/dist/std-store"
+export BLOOD_CACHE_DIR="$run/cache" BLOOD_JOBS=2 BLOOD_THREADS=2 BLOOD_CACHE_MAX_GB=2
+export BLOOD_NO_VERDICT_CACHE=1
+test "$(command -v blood)" = "$run/dist/blood"
+sh tests/toolchain.sh --probe
+```
+
+The probe checks the executable, JSON version and sibling `std-store/sysroot.k2`,
+then typechecks a standard-library call before any package fetch. Keep this
+shell for the steps below, including any client examples. Run `exit` when done.
+The trap removes only this run's directory and the parent shell retains its
+original compiler and cache settings.
+
+## Reproduce CI
+
+Prepare both graphs online from the checkout root, in order.
+
+```sh
+python3 tests/check-lock.py core
+blood pkg fetch
+sh tests/http.sh fetch
+git diff --exit-code -- package.lock tests/http/package.lock
+```
+
+The core fetch alone supports `sh tests/consumer.sh`. Both locks contain the
+same grant-free [graphql 0.1.1](https://github.com/cjanietz/graphql.blood/releases/tag/v0.1.1).
+Only the HTTP workspace resolves native packages. The [lock checks](../tests/check-lock.py)
+verify origins, commits, hashes, dependency edges and grants before fetch.
+Blood keeps package data and Git receipts under `$BLOOD_CACHE_DIR/v1/pkgs`
+and separates workspaces under `v1/ws`. Preserve the same cache for all
+fixtures. There is no checkout-local package cache to copy.
+
+With external network access disabled and loopback available, run
+
+```sh
+sh tests/verify.sh
+blood --frozen test --asan
+blood --frozen test --ubsan
+```
+
+Verification re-locks disposable copies offline and compares them byte for
+byte with the tracked locks. The scripts disable Git during offline replay
+so a local mirror cannot silently restore a missing package or receipt.
+Verification runs frozen check, lint, debug and release
+tests. `BLOOD_NO_VERDICT_CACHE=1` makes each invocation execute its tests
+even when the build is warm. Each build runs [25 named tests](../tests/core-tests.txt), comprising
+24 server cases and the parser's inline `graphql.viewer query`. The two
+temporary workspaces run seven direct and four HTTP tests, followed by a
+Python loopback matrix. Node.js and OpenSpec are unnecessary. The optional
+GraphQL.js reference refresh uses a separate directory.
+
+When changing dependencies, review both parser declarations, update the
+expected release pins and generate locks explicitly with `blood pkg lock`
+and `sh tests/http.sh lock`. Inspect the diffs, then repeat preparation with
+an empty cache. A local parser checkout cannot qualify a release. If a
+dependency or receipt is missing, repeat the online fetch in a fresh cache
+before retrying offline verification.
+
+## Test a Git installation
+
+From a clean checkout of the exact published revision run
+
+```sh
+sh tests/git-consumer.sh https://github.com/cjanietz/graphql-server.blood.git "$(git rev-parse HEAD)"
+```
+
+The script uses another empty cache. It verifies the two-entry lock, runs
+the greeting with no grants, re-locks offline and repeats the test with an
+identical lock. Use `"file://$PWD"` for a local commit. Pushes to main run
+this step at the pushed SHA. Pull requests verify their checkout. The weekly
+job also runs both sanitizers.
 
 ## Local Git exclusions
 
@@ -15,48 +112,3 @@ Local rules in `.git/info/exclude` stay in this checkout. If you use OpenSpec in
 /.claude/commands/opsx/
 /.github/prompts/opsx-*
 ```
-
-## Try an unpublished parser
-
-Run the following from the server root with a sibling graphql.blood checkout. Only temporary copies use the local dependency.
-
-```sh
-(
-  set -eu
-  dir=$(mktemp -d)
-  trap 'rm -rf "$dir"' EXIT
-  mkdir "$dir/graphql" "$dir/graphql_server"
-  cp ../graphql.blood/*.blood "$dir/graphql/"
-  cp lib.blood tests/parser_tests.blood "$dir/graphql_server/"
-  echo 'Workspace { members: ["graphql", "graphql_server"] }' > "$dir/workspace.blood"
-  echo 'Package { name: "graphql_server", deps: [Dep { name: "graphql", source: .Path { path: "../graphql" }, caps: [] }] }' > "$dir/graphql_server/package.blood"
-  cd "$dir"
-  blood test -k 'inclusive parser budgets'
-)
-```
-
-## Reproduce CI
-
-Use Blood 0.0.20 with its matching std-store and Clang 16 or newer. Prepare both caches online from the repository root.
-
-```sh
-blood pkg fetch
-sh tests/http.sh fetch
-```
-
-Then run `sh tests/verify.sh` offline. No Node.js or OpenSpec installation is required. This checks lock consistency, establishes a compiler head with `blood check`, then runs frozen lint and debug and release tests. It also runs the direct and HTTP consumers in temporary workspaces. The current suite runs 25 tests per build, seven direct consumer tests and four HTTP tests, followed by a Python 3 loopback check.
-
-After an intentional parser update, run `blood pkg lock` and `sh tests/http.sh lock`, review both lockfiles and repeat preparation. A stale lock fails verification. The root lock may be regenerated during that check, so inspect its diff before retrying.
-
-## Test a Git installation
-
-After pushing main, CI runs the following network check from the pushed checkout.
-Pull requests use the local checkout and skip this step.
-
-```sh
-sh tests/git-consumer.sh https://github.com/cjanietz/graphql-server.blood.git "$(git rev-parse HEAD)"
-```
-
-This checks that only the server and pinned parser resolve, runs the query,
-then repeats with an offline lock and verifies that the lock stays unchanged.
-For a local commit use "file://$PWD" as the first argument.

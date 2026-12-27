@@ -28,7 +28,7 @@ test "consumer http" {
     let handler = adapter()
     let output = std.bytes.Bytes.new()
     handler.reply.write(mut output, [], false, .Full)
-    assert std.text.ends_with(output.into_str_lossy(), "\r\n\r\n0.1.0")
+    assert std.text.ends_with(output.into_str_lossy(), "\r\n\r\n0.1.1")
 }
 
 struct App { count: u64 = 0 }

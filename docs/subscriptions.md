@@ -21,7 +21,7 @@ closes an active source. During drain, the host must visit every outstanding
 subscription and cancel it, including idle subscriptions. Recheck identity
 before delivery using authorized. Queue capacity is in bytes. An overflow
 cancels the affected operation and clears its pending data. Run
-blood test -k 'subscription lifecycle' for interleaved fast and slow clients,
+`blood --frozen test -k 'subscription lifecycle'` for interleaved fast and slow clients,
 expiry during delivery and cancellation racing drain.
 
 ## GraphQL SSE
@@ -46,5 +46,8 @@ on transport loss. The host must enforce a write queue cap for each socket.
 
 The session closes with 4401 before acknowledgement, 4408 on timeout,
 4409 for a duplicate active ID and 4429 for repeated initialization.
-Use sh tests/http.sh for masked-frame and SSE checks in memory. The live
-loopback matrix exercises ordinary GraphQL HTTP requests only.
+After [preparing the two dependency graphs](development.md#reproduce-ci)
+with Blood 0.0.25, run `sh tests/http.sh test` for masked-frame and SSE checks
+in memory. The live loopback matrix exercises ordinary GraphQL HTTP requests
+only. The fixture checks the ownership transfer at compile time. The host
+must close the detached descriptor and consume any unread bytes once.

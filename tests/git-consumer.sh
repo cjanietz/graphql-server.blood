@@ -2,30 +2,31 @@
 # Run from a checkout of the revision under test.
 set -eu
 cd "$(dirname "$0")/.."
+root=$PWD
 source_url=${1:?expected Git URL}
 revision=${2:?expected full commit SHA}
-parser=$(awk -F '"' '/commit:/{print $2}' package.lock)
-dir=$(mktemp -d)
+[ "$(git rev-parse HEAD)" = "$revision" ] || { echo "Expected the full checkout SHA" >&2; exit 1; }
+dir=$(mktemp -d "${TMPDIR:-/tmp}/graphql-server.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
-cp examples/query.blood.example "$dir/query_tests.blood"
-cd "$dir"
+mkdir "$dir/client"
+export BLOOD_CACHE_DIR="$dir/cache"
+cp examples/query.blood.example "$dir/client/query_tests.blood"
+cd "$dir/client"
+sh "$root/tests/toolchain.sh"
 echo 'Package { name: "client" }' > package.blood
 blood pkg add "$source_url" --name=graphql_server --rev="$revision"
 blood pkg lock
-awk -F '"' -v server="$revision" -v parser="$parser" '
-    /name:/ { name=$2; count++ }
-    /commit:/ && name=="graphql_server" && $2==server { core=1 }
-    /commit:/ && name=="graphql" && $2==parser { syntax=1 }
-    END { exit !(count==2 && core && syntax) }
-' package.lock
+export BLOOD_OFFLINE=1 BLOOD_GIT=/usr/bin/false BLOOD_NO_VERDICT_CACHE=1
+python3 "$root/tests/check-lock.py" git "$source_url" "$revision"
 cp package.lock before.lock
 check_query() {
     blood --frozen test -k 'consumer greeting' >results || { cat results; exit 1; }
     cat results
-    grep -q 'passed=1 ' results
+    grep -q 'executed=1 passed=1 failed=0 skipped=0 refused=0' results
 }
-blood check
+blood --frozen check
 check_query
 blood pkg lock --offline
+cmp before.lock package.lock
 check_query
 cmp before.lock package.lock
