@@ -1,5 +1,7 @@
 # graphql-server.blood
 
+[![BloodPkg](https://bloodpkg.org/badge/cjanietz/graphql-server.blood.svg)](https://bloodpkg.org/pkg/cjanietz/graphql-server.blood/)
+
 Embed GraphQL in a Blood application. Compile a schema, validate operations
 and execute queries with your own resolvers. The optional [HTTP adapter](docs/http.md)
 shares the core's version and lives in the same repository.
