@@ -1,6 +1,6 @@
 namespace graphql_server
 
-struct Recorder { events: Vec<str> = [], early: bool = false, fault: Stage = .Errors }
+struct Recorder { events: Vec<str> = [], early: bool = false, fault: Stage = .Errors, reject: bool = false }
 
 impl Hooks for Recorder {
     fn now(h: Self) -> u64 { h.events.len() }
@@ -18,7 +18,10 @@ impl Hooks for Recorder {
         if event.stage == .Response { local.metadata = local.state.lookup("id") }
         .None
     }
-    fn validate(h: Self,op: graphql.Node) -> Option<Problem> { .None }
+    fn validate(h: Self,op: graphql.Node) -> Option<Problem> {
+        if h.reject { return .Some(Problem { message: "Operation denied" }) }
+        .None
+    }
     fn format(h: Self,e: Problem) -> str { "Safe" }
 }
 
@@ -76,4 +79,19 @@ test "server modes" {
         logs.push(fail_start.hooks.events.clone())
     }
     for i in 0..3 { assert logs[i] == logs[i+3] }
+
+    let .Ok(cached) = server(Config { schema: .Some(move schema),plugins: ["b"],
+        cache: CacheOptions { documents: 1,responses: 1,ttl: 10 } },Recorder {}) else { assert false
+        return }
+    start(mut cached)?
+    let request = Request { query: req.query.clone(),partition: "Ada",now: 1 }
+    assert execute_operation(mut cached,request,"Ada",mut spy).data.is_some()
+    let before = spy.calls.len()
+    cached.hooks.reject = true
+    let rejected = execute_operation(mut cached,request,"Ada",mut spy)
+    assert rejected.data.is_none() && rejected.errors[0].detail.message == "Operation denied"
+    cached.hooks.reject = false
+    cached.hooks.fault = .Authorize
+    assert execute_operation(mut cached,request,"Ada",mut spy).data.is_none()
+    assert cached.stores.metrics.hits == 2 && cached.stores.metrics.responses == 0 && spy.calls.len() == before
 }

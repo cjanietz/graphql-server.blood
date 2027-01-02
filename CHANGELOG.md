@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Schema compilation and whole-document validation use the pinned GraphQL
+  library. The server rejects conflicting nested selections and invalid SDL
+  defaults, and diagnostics can identify a declaration more precisely. See
+  the schema and validation reference tests for representative cases.
+- Live introspection reads the compiled schema. Directive listings support
+  `includeDeprecated`, and directives expose `isDeprecated` and
+  `deprecationReason`. The introspection tests cover extension fields,
+  type wrappers, defaults, and deprecation filtering.
+- Standard validation has finite work, spread, and field comparison budgets.
+  Requests that exceed them fail before dispatch or document caching. The
+  validation budget and fragment expansion tests exercise those boundaries.
+
 ## 0.1.1
 
 - Updated `graphql_server` and `graphql_server_http` together for Blood

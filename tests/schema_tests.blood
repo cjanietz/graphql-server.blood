@@ -12,7 +12,12 @@ test "schema registry" {
     assert s.names.lookup(type_name(f)) == s.names.lookup("User")
     let .Err(e) = compile_schema("type Query { id: ID }\nextend type Missing { x: Int }") else { assert false
         return }
-    assert e.line == 2 && e.column == 1
+    assert e.code == "INVALID_EXTENSION_TARGET" && e.line == 2 && e.column == 13
+    let .Err(short) = compile_with_budget("type Query { id: ID }",0) else { assert false
+        return }
+    assert short.code == "SCHEMA_LIMIT"
+    assert compile_schema("type Query { n(value: Int = \"bad\"): Int }").is_err()
+    assert compile_schema("scalar Date type Query { n(value: Date = \"today\"): Int }").is_ok()
 }
 
 test "schema type graph" {
@@ -25,7 +30,7 @@ test "schema type graph" {
     }
     let .Err(e) = compile_schema("type Query { id: ID } input A { b: B! } input B { a: A! }") else { assert false
         return }
-    assert e.message.contains("cycle")
+    assert e.code == "INPUT_CYCLE"
 }
 
 test "metadata" {

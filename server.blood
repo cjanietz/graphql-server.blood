@@ -286,11 +286,12 @@ fn document<H: Hooks>(mut srv: Server<H>,source: str,operation: str,key: str,mut
         srv.stores.metrics.misses += 1
     }
     enter(mut srv.hooks,srv.config.plugins,mut scope,.Parse,operation)?
-    let parsed = graphql.parse_with(source,graphql.Options { max_bytes: srv.config.max_bytes,max_tokens: srv.config.max_tokens,max_depth: srv.config.max_depth,max_comments: srv.config.max_comments })
+    let parsed = operation_sources(source,graphql.Options { max_bytes: srv.config.max_bytes,max_tokens: srv.config.max_tokens,max_depth: srv.config.max_depth,max_comments: srv.config.max_comments })
     leave(mut srv.hooks,srv.config.plugins,mut scope,.Parse,operation,srv.config.plugins.len())
-    if parsed is .Err(err) { return .Err(Problem { message: err.message.clone(),line: err.position.line,column: err.position.column,code: if err.kind == .Limit { "OPERATION_LIMIT_EXCEEDED" } else { "GRAPHQL_PARSE_FAILED" } }) }
+    if parsed is .Err(err) { return .Err(err.clone()) }
+    let .Ok(sources) = move parsed else { return .Err(Problem { message: "Invalid document" }) }
     enter(mut srv.hooks,srv.config.plugins,mut scope,.Validate,operation)?
-    let ready = prepare_parsed(srv.schema,move parsed,"",allow_operation)
+    let ready = prepare_sources(srv.schema,move sources,"",allow_operation,validation_options())
     leave(mut srv.hooks,srv.config.plugins,mut scope,.Validate,operation,srv.config.plugins.len())
     if srv.config.cache.documents > 0 && ready is .Ok(p) { save(mut srv.stores.documents,key,p.clone(),srv.config.cache.documents) }
     ready

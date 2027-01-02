@@ -89,6 +89,47 @@ test "standard introspection" {
     assert missing.data is .Some("{\"__type\":null}") && missing.errors.is_empty()
 }
 
+test "introspection compiled metadata" {
+    let .Ok(s) = compile_schema("schema { query: Root } type Root { viewer(omitted: ID, explicit: ID = null): Node } interface Node { id: ID } type User implements Node { id: ID } extend type User { friends: [User!]! }") else { assert false
+        return }
+    let spy = Spy {}
+    let r = sample(s,"{ root: __type(name:\"Root\") { fields { args { name defaultValue } } } user: __type(name:\"User\") { fields { name type { kind ofType { kind ofType { kind ofType { kind name } } } } } } node: __type(name:\"Node\") { possibleTypes { name } } hidden: __type(name:\"__Root\") { name } }",mut spy)
+    let .Some(data) = r.data else { assert false
+        return }
+    assert r.errors.is_empty() && spy.calls.is_empty()
+    assert data.contains("\"name\":\"omitted\",\"defaultValue\":null")
+    assert data.contains("\"name\":\"explicit\",\"defaultValue\":\"null\"")
+    assert data.contains("\"friends\",\"type\":{\"kind\":\"NON_NULL\",\"ofType\":{\"kind\":\"LIST\",\"ofType\":{\"kind\":\"NON_NULL\",\"ofType\":{\"kind\":\"OBJECT\",\"name\":\"User\"}}}}")
+    assert data.contains("\"possibleTypes\":[{\"name\":\"User\"}]") && data.contains("\"hidden\":null")
+}
+
+test "introspection directive deprecation" {
+    let .Ok(s) = compile_schema("type Query { id: ID } directive @current(oldArg: Int @deprecated, newArg: Int) on FIELD directive @obsolete @deprecated(reason: \"use current\") on FIELD") else { assert false
+        return }
+    let spy = Spy {}
+    let source = "{ __schema { directives { name args { name } } } }"
+    let visible = sample(s,source,mut spy)
+    let .Some(visible_data) = visible.data else { assert false
+        return }
+    assert visible.errors.is_empty() && visible_data.contains("\"current\"") && visible_data.contains("\"newArg\"")
+    assert !visible_data.contains("\"obsolete\"") && !visible_data.contains("\"oldArg\"")
+    let inclusive = sample(s,"{ __schema { directives(includeDeprecated:true) { name isDeprecated deprecationReason args(includeDeprecated:true) { name isDeprecated defaultValue } } } }",mut spy)
+    let .Some(all) = inclusive.data else { assert false
+        return }
+    assert inclusive.errors.is_empty()
+    assert all.contains("\"name\":\"obsolete\",\"isDeprecated\":true,\"deprecationReason\":\"use current\"")
+    assert all.contains("\"name\":\"oldArg\",\"isDeprecated\":true,\"defaultValue\":null")
+
+    let .Ok(srv) = server(Config { schema: .Some(move s),cache: CacheOptions { documents: 1 } },Plain {}) else { assert false
+        return }
+    start(mut srv)?
+    let request = Request { query: source.clone() }
+    assert execute_operation(mut srv,request,"",mut spy).data.is_some()
+    srv.config.introspection = false
+    assert execute_operation(mut srv,request,"",mut spy).data.is_none()
+    assert srv.stores.metrics.hits == 1 && spy.calls.is_empty()
+}
+
 pub fn bench_sequential(mut b: std.perf.Bencher) -> u64 {
     let .Ok(s) = compile_schema("type Query { viewer: User } type User { name: String }") else { return 0 }
     let .Ok(p) = prepare(s,"{ viewer { name } }") else { return 0 }

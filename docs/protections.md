@@ -4,8 +4,13 @@
 
 Config defaults to 256 KiB source, 10000 tokens, 1000 comments and parser
 depth 64. Limits defaults to operation depth 20, 100 aliases, cost 1000,
-list multiplier 10 and 50 returned errors. Validation fails fast. All
-ceilings are inclusive. Fragment expansion counts toward operation depth.
+list multiplier 10 and 50 returned errors. Standard validation caps work at
+100,000 units, fragment processing at 10,000 spreads, and field comparisons
+at 10,000 pairs. A budget failure returns `OPERATION_LIMIT_EXCEEDED` and the
+document is excluded from the prepared document cache. Ceilings are inclusive.
+The server also bounds execution expansion at depth 128 and 100,000 visited
+selections per operation, including fragment spreads. Nested response fields
+count toward the configured operation cost depth.
 With depth 1, { ...A } fragment A on Query { viewer { name } } fails
 before dispatch with OPERATION_LIMIT_EXCEEDED.
 

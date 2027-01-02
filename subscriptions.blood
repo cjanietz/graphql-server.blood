@@ -17,8 +17,12 @@ pub enum StreamResult { Pending, Next { body: str }, Complete, Error { message: 
 
 pub fn subscribe<C,P: Producer<C>,H: Hooks>(srv: Server<H>,req: Request,ctx: C,mut source: P,capacity: u64) -> Subscription fails { Problem } {
     if srv.life != .Running || !source.authorized(ctx) { fail Problem { message: "Unauthorized",code: "FORBIDDEN" } }
-    let parsed = graphql.parse_with(req.query,graphql.Options { max_bytes: srv.config.max_bytes,max_tokens: srv.config.max_tokens,max_depth: srv.config.max_depth,max_comments: srv.config.max_comments })
-    let .Ok(p) = prepare_parsed(srv.schema,move parsed,"",allow_operation) else { fail Problem { message: "Invalid subscription" } }
+    let parsed = operation_sources(req.query,graphql.Options { max_bytes: srv.config.max_bytes,max_tokens: srv.config.max_tokens,max_depth: srv.config.max_depth,max_comments: srv.config.max_comments })
+    if parsed is .Err(e) { fail e.clone() }
+    let .Ok(sources) = move parsed else { fail Problem { message: "Invalid subscription" } }
+    let ready = prepare_sources(srv.schema,move sources,"",allow_operation,validation_options())
+    if ready is .Err(e) { fail e.clone() }
+    let .Ok(p) = move ready else { fail Problem { message: "Invalid subscription" } }
     let i = p.select(srv.schema,"",req.operation)?
     let op = p.tree.root.children[i]
     if op.value != "subscription" || (srv.config.named_only && name(op).is_empty()) || (!srv.config.introspection && introspects(p.tree.root)) {
@@ -27,14 +31,13 @@ pub fn subscribe<C,P: Producer<C>,H: Hooks>(srv: Server<H>,req: Request,ctx: C,m
     if srv.hooks.validate(op) is .Some(e) { fail e.clone() }
     let vars = variables(srv.schema,op,req.variables)?
     let _cost = complexity(srv.schema,p,op,vars,srv.config.limits)?
-    let .Some(root) = srv.schema.roots.lookup("subscription") else { fail Problem { message: "Missing subscription root" } }
+    let .Some(root) = srv.schema.root("subscription") else { fail Problem { message: "Missing subscription root" } }
     let fields = Fields {}
     gather(srv.schema,p,vars,root,op,mut fields)
     if fields.items.len() != 1 { fail Problem { message: "Expected one active field" } }
     let field = fields.items[0].clone()
-    let .Some(t) = srv.schema.definition(root) else { fail Problem { message: "Invalid root" } }
-    let .Some(def) = member(t,.Fields,name(field)) else { fail Problem { message: "Invalid field" } }
-    let args = inputs(srv.schema,def,field,.Arguments,op,vars,false,0)?
+    let .Some(declaration) = lookup_field(srv.schema,root,name(field)) else { fail Problem { message: "Invalid field" } }
+    let args = inputs(srv.schema,declaration,field,.Arguments,vars,.Literal,0)?
     if !source.open(ctx,name(field),args) { fail Problem { message: "Cannot start event source" } }
     Subscription { prepared: move p,field: move field,vars: move vars,root: root.clone(),capacity }
 }
@@ -58,10 +61,9 @@ pub fn next_event<C,P: Producer<C>,R: Resolver<C>,H: Hooks>(srv: Server<H>,mut s
         return .Error { message: "Event source failed" } }
     let .Next { data } = move event else { cancel(mut sub,mut source,ctx)
         return .Complete }
-    let .Some(root) = srv.schema.definition(sub.root) else { cancel(mut sub,mut source,ctx)
+    let .Some(declaration) = lookup_field(srv.schema,sub.root,name(sub.field)) else { cancel(mut sub,mut source,ctx)
         return .Complete }
-    let .Some(def) = member(root,.Fields,name(sub.field)) else { cancel(mut sub,mut source,ctx)
-        return .Complete }
+    let def = declaration.located().syntax()
     let .Some(t) = child(def,.Type) else { cancel(mut sub,mut source,ctx)
         return .Complete }
     let r = Response {}

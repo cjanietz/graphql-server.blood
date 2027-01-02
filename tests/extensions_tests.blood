@@ -33,6 +33,8 @@ test "persisted operations" {
     assert response_json(execute_operation(mut srv,req,"Ada",mut spy)).contains("PERSISTED_QUERY_NOT_FOUND")
     req.query = "{ strict }"
     assert execute_operation(mut srv,req,"Ada",mut spy).data.is_none() && spy.calls.is_empty()
+    req.query = "{viewer{name}}"
+    assert execute_operation(mut srv,req,"Ada",mut spy).data.is_none() && spy.calls.is_empty()
     req.query = source.clone()
     assert execute_operation(mut srv,req,"Ada",mut spy).data.is_some()
     req.query = ""

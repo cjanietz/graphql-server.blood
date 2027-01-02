@@ -90,8 +90,18 @@ test "consumer service dispatch" {
     assert field(services, Context { allowed: false }, 1) is .Err(.Denied)
 }
 
+struct BoundFields { seen: Vec<u64> = [] }
+
+impl graphql_server.Resolver<Context> for BoundFields {
+    fn resolve(mut app: Self,ctx: Context,id: u64,key: str,parent: graphql.Node,args: graphql_server.Variables) -> Result<Option<graphql.Node>,graphql_server.Problem> {
+        if key == "viewer" { return .Ok(.Some(graphql_server.object_value("User"))) }
+        app.seen.push(id)
+        .Ok(.Some(graphql.Node { kind: .IntValue, value: "1" }))
+    }
+}
+
 test "consumer schema bindings" {
-    let .Ok(s) = graphql_server.compile_schema("type Query { value: Int count: Int } type User { id: ID } extend type User { friends: [User!]! }") else { assert false
+    let .Ok(s) = graphql_server.compile_schema("type Query { value: Int count: Int viewer: User } type User { id: ID } extend type User { friends: [User!]! value: Int }") else { assert false
         return }
     let .Ok(a) = s.bind("Query","value") else { assert false
         return }
@@ -110,6 +120,14 @@ test "consumer schema bindings" {
         return }
     assert graphql_server.type_text(f) == "[User!]!"
     assert s.names.lookup(graphql_server.type_name(f)) == s.names.lookup("User")
+    let .Ok(c) = s.bind("User","value") else { assert false
+        return }
+    let .Ok(operation) = graphql_server.prepare(s,"{ value viewer { value } }") else { assert false
+        return }
+    let app = BoundFields {}
+    let response = graphql_server.execute(s,operation,"","",graphql_server.Variables {},ctx,mut app)
+    assert response.data is .Some("{\"value\":1,\"viewer\":{\"value\":1}}")
+    assert a != c && app.seen == [a,c]
 }
 
 fn paired(outer: (mut RequestState) -> (), inner: (mut RequestState) -> ()) -> u64 {

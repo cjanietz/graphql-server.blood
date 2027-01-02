@@ -29,8 +29,11 @@ Run blood test -k execution and compare tests/reference/execution.json.
 ## Introspection execution
 
 Run blood test -k introspection for the GraphQL.js 17.1.0 default document.
-Fields and enum values exclude deprecated entries unless includeDeprecated
-is true. An unknown __type(name: "Missing") returns null without an error.
+Live introspection uses the compiled schema, including fields added by SDL
+extensions. Fields, input fields, arguments, enum values, and directives
+exclude deprecated entries unless `includeDeprecated` is true on their list.
+Directives expose `isDeprecated` and `deprecationReason`. An unknown
+`__type(name: "Missing")` returns null without an error.
 
 ## Sequential baseline
 

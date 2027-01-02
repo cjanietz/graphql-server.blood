@@ -94,15 +94,15 @@ fn complete<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,vars: Variables,ctx
         return "[${std.text.join(items,",")}]"
     }
     let key = name(t)
-    if s.definition(key) is .Some(d) {
-        if d.kind == .ScalarTypeDefinition {
+    if s.view() is .Some(vw) && vw.definition(key) is .Some(d) {
+        if d.kind() == .ScalarTypeDefinition {
             if scalar(key,v,.Output,no_custom) is .Ok(x) {
                 if x.kind == .StringValue { return std.json.encode(x.value) }
                 return x.value.clone()
             }
-        } else if d.kind == .EnumTypeDefinition && member(d,.Values,v.value).is_some() {
+        } else if d.kind() == .EnumTypeDefinition && vw.enum_value(key,v.value).is_some() {
             return std.json.encode(v.value)
-        } else if composite(d.kind) && v.kind == .ObjectValue {
+        } else if d.is_composite() && v.kind == .ObjectValue {
             let actual = if v.value.is_empty() { key.clone() } else { v.value.clone() }
             if s.possible(key,actual) { return run_set(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,f,actual,v,path) }
         }
@@ -116,7 +116,6 @@ fn run_set<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,vars: Variables,ctx:
     let fields = Fields {}
     gather(s,p,vars,kind,n,mut fields)
     let parts: Vec<str> = []
-    let .Some(t) = s.definition(kind) else { return "null" }
     for f in fields.items {
         let key = name(f)
         let alias = response_key(f)
@@ -125,10 +124,11 @@ fn run_set<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,vars: Variables,ctx:
         let prefix = "${std.json.encode(alias)}:"
         if key == "__typename" { parts.push("$prefix${std.json.encode(kind)}")
             continue }
-        let .Some(def) = lookup_field(s,t,key) else { continue }
+        let .Some(declaration) = lookup_field(s,kind,key) else { continue }
+        let def = declaration.located().syntax()
         let .Some(out) = child(def,.Type) else { continue }
         let before = r.errors.len()
-        let args = try inputs(s,def,f,.Arguments,n,vars,false,0)
+        let args = try inputs(s,declaration,f,.Arguments,vars,.Literal,0)
         let value = if args is .Ok(meta_args) && (kind.starts_with("__") || key.starts_with("__")) { resolve_meta(s,parent,key,meta_args) } else if args is .Ok(a) && s.bind(kind,key) is .Ok(id) {
             let opened = try enter(mut hooks,keys,mut scope,.Field,key)
             let result = if opened is .Err(err) { Result<Option<graphql.Node>,Problem>.Err(err.clone()) } else {
@@ -175,7 +175,7 @@ fn observed<C,R: Resolver<C>,H: Hooks>(s: Schema,p: Prepared,policy: str,key: st
     let result = try variables(s,op,raw)
     if result is .Err(e) { return request_error(e) }
     let .Ok(vars) = result else { return Response {} }
-    let .Some(root) = s.roots.lookup(op.value) else { return Response {} }
+    let .Some(root) = s.root(op.value) else { return Response {} }
     let r = Response {}
     let data = run_set(s,p,vars,ctx,mut app,mut hooks,keys,mut scope,mut r,op,root,object_value(root),[])
     r.data = .Some(move data)

@@ -2,11 +2,14 @@
 
 ## Operation validation
 
-prepare(schema, source) checks every operation before selection. Repeating
+prepare(schema, source) uses the shared GraphQL validator to check every operation before selection. Repeating
 id through a compatible fragment is valid. In the selection and policy test,
 query A { id } query B { ...F } followed on line two by
 fragment F on Query { ...F } fails on line two even if A was intended.
-Validation stops at the first error and has no access to the field dispatcher.
+The server returns the first reported issue with its source location when
+available. HTTP and direct server requests use `GRAPHQL_PARSE_FAILED` for
+syntax errors, `GRAPHQL_VALIDATION_FAILED` for invalid documents, and
+`OPERATION_LIMIT_EXCEEDED` for exhausted parse or validation budgets.
 The [fixture inventory](../tests/reference/README.md) records sampled rules.
 
 ## Operation selection
@@ -21,6 +24,9 @@ Build a fresh Variables map of value nodes for every call. Pass the selected
 operation and map to variables. Omitting x for id(x: ID = 7) gives "7".
 Supplying null for $x: ID! = 4 fails even though a default exists.
 The coercion and reuse test also checks OneOf objects and enum membership.
+JSON variable strings can name enum values. GraphQL literals use unquoted
+enum names. SDL can declare custom scalars and their defaults, while the
+request pipeline requires a runtime conversion for supplied custom scalar values.
 
 ## Validation rules
 

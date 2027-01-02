@@ -1,10 +1,13 @@
 namespace graphql_server
 
 @derive(Copy)
-struct Feed { cursor: u64 = 0, closed: u64 = 0, permitted: bool = true, available: bool = true }
+struct Feed { cursor: u64 = 0, closed: u64 = 0, opened: u64 = 0, permitted: bool = true, available: bool = true }
 impl Producer<str> for Feed {
     fn authorized(source: Self,ctx: str) -> bool { source.permitted && ctx == "Ada" }
-    fn open(mut source: Self,ctx: str,field: str,args: Variables) -> bool { source.available }
+    fn open(mut source: Self,ctx: str,field: str,args: Variables) -> bool {
+        source.opened += 1
+        source.available
+    }
     fn poll(mut source: Self) -> Delivery {
         source.cursor += 1
         if source.cursor == 1 { return .Next { data: string_value("bad") } }
@@ -31,6 +34,9 @@ test "subscription lifecycle" {
     let feed = Feed {}
     let multiple = try subscribe(srv,Request { query: "subscription { count other }" },"Ada",mut feed,1000)
     assert multiple.is_err()
+    let cyclic = Request { query: "subscription S { count } query Q { ...F }\nfragment F on Query { ...F }",operation: "S" }
+    let invalid = try subscribe(srv,cyclic,"Ada",mut feed,1000)
+    assert invalid is .Err(e) && e.line == 2 && feed.opened == 0
     feed.available = false
     let failed = try subscribe(srv,req,"Ada",mut feed,1000)
     assert failed.is_err() && feed.closed == 0

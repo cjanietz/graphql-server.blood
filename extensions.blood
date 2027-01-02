@@ -73,6 +73,13 @@ fn doc_key<H: Hooks>(srv: Server<H>,source: str) -> str {
     "${digest(srv.schema.source)}:${c.cache.generation}:${c.max_bytes}:${c.max_tokens}:${c.max_comments}:${c.max_depth}:${digest(source)}"
 }
 
+fn canonical(n: graphql.Node) -> str {
+    let parts: Vec<str> = []
+    for c in n.children { parts.push(canonical(c)) }
+    if n.kind == .ObjectValue { parts.sort() }
+    "${n.kind}:${n.value.len()}:${n.value}(${std.text.join(parts,",")})"
+}
+
 fn cache_key(req: Request,document: str) -> str {
     let parts: Vec<str> = []
     for k in req.variables.values.keys_view() {

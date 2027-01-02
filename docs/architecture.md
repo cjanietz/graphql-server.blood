@@ -1,6 +1,10 @@
 # Integration boundaries
 
-The application owns the listener, routing and HTTP grants. The library depends only on the graphql parser with an empty capability set. Syntax parsing gives us an AST or diagnostic. The core validates schemas and operations, dispatches resolvers and completes responses.
+The application owns the listener, routing and HTTP grants. The server uses
+the grant-free GraphQL library for parsing, schema compilation, and standard
+operation validation. The server applies request policies and coerces runtime
+inputs, dispatches resolvers, and completes responses. Live introspection
+reads the same compiled schema used for validation and execution.
 
 ## Two consumers
 

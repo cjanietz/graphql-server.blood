@@ -41,6 +41,69 @@ test "limit boundaries" {
     assert spy.calls.len() == 1
 }
 
+fn validate_with_limit(s: Schema,text: str,options: graphql.validate.Options) -> Result<Prepared,Problem> {
+    let .Ok(sources) = operation_sources(text,graphql.Options {}) else {
+        return .Err(Problem { message: "Test document did not parse" })
+    }
+    prepare_sources(s,move sources,"",allow_operation,options)
+}
+
+test "standard validation budgets" {
+    let .Ok(s) = compile_schema("type Query { id: ID }") else { assert false
+        return }
+    assert validate_with_limit(s,"{ id }",graphql.validate.Options { max_work: 100 }).is_ok()
+    assert validate_with_limit(s,"{ id }",graphql.validate.Options { max_work: 0 }) is .Err(work) && work.code == "OPERATION_LIMIT_EXCEEDED"
+    assert validate_with_limit(s,"{ id }",graphql.validate.Options { max_spreads: 0,max_field_pairs: 0 }).is_ok()
+    let spread = "{ ...F } fragment F on Query { id }"
+    assert validate_with_limit(s,spread,graphql.validate.Options { max_spreads: 10 }).is_ok()
+    assert validate_with_limit(s,spread,graphql.validate.Options { max_spreads: 0 }) is .Err(edges) && edges.code == "OPERATION_LIMIT_EXCEEDED"
+    assert validate_with_limit(s,"{ id id }",graphql.validate.Options { max_field_pairs: 0 }) is .Err(pairs) && pairs.code == "OPERATION_LIMIT_EXCEEDED"
+
+    let .Ok(srv) = server(Config { schema: .Some(move s),cache: CacheOptions { documents: 1 } },Plain {}) else { assert false
+        return }
+    start(mut srv)?
+    let app = Spy {}
+    let invalid = execute_operation(mut srv,Request { query: "{\n  nope\n}" },"",mut app)
+    assert invalid.data.is_none() && invalid.errors[0].detail.line == 2 && invalid.errors[0].detail.column == 3
+    assert invalid.errors[0].extensions.lookup("code") is .Some("GRAPHQL_VALIDATION_FAILED")
+    let source = "{"
+    for i in 0..151 { source.push(" id") }
+    source.push(" }")
+    let limited = execute_operation(mut srv,Request { query: move source },"",mut app)
+    assert limited.data.is_none() && limited.errors[0].extensions.lookup("code") is .Some("OPERATION_LIMIT_EXCEEDED")
+    assert app.calls.is_empty() && srv.stores.documents.len() == 0
+}
+
+fn fragment_chain(operation: str,parent: str,field: str,links: u64,repeat: bool) -> str {
+    let source = "$operation { ...F0 } "
+    for i in 0..links {
+        let next = i+1
+        let spread = if repeat { "...F$next ...F$next" } else { "...F$next" }
+        source.push("fragment F$i on $parent { $spread } ")
+    }
+    source.push("fragment F$links on $parent { $field }")
+    move source
+}
+
+test "bounded fragment expansion" {
+    let .Ok(srv) = server(Config { sdl: .Some("type Query { id: ID } type Subscription { count: Int }") },Plain {}) else { assert false
+        return }
+    start(mut srv)?
+    let app = Spy {}
+    let good = fragment_chain("query","Query","id",32,false)
+    assert prepare(srv.schema,good).is_ok()
+    assert execute_operation(mut srv,Request { query: move good },"",mut app).data.is_some()
+    for text in [fragment_chain("query","Query","id",130,false),fragment_chain("query","Query","id",18,true)] {
+        assert prepare(srv.schema,text) is .Err(e) && e.code == "OPERATION_LIMIT_EXCEEDED"
+        let response = execute_operation(mut srv,Request { query: text.clone() },"",mut app)
+        assert response.data.is_none() && response.errors[0].extensions.lookup("code") is .Some("OPERATION_LIMIT_EXCEEDED")
+    }
+    let feed = Feed {}
+    let deep = Request { query: fragment_chain("subscription","Subscription","count",130,false) }
+    let denied = try subscribe(srv,deep,"Ada",mut feed,1000)
+    assert denied is .Err(e) && e.code == "OPERATION_LIMIT_EXCEEDED" && feed.opened == 0
+}
+
 test "deadline and cancellation" {
     let .Ok(srv) = server(Config { schema: .Some(sample_schema()?),plugins: ["clock"] },Timer { deadline: 101 }) else { assert false
         return }
