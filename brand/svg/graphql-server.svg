@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 837 115" role="img" aria-label="GraphQL Server">
+  <title>GraphQL Server</title>
+  <g fill="#dc1f3a" fill-rule="evenodd">
+    <path data-part="tip" d="M30.804 3A6 6 0 0 1 41.196 3L53.898 25H18.102Z"/>
+    <path data-part="G" d="M13.483 33H58.517L67.177 48H36A18 18 0 1 0 51.588 75H42A9 9 0 1 1 42 57H70.857A36 36 0 1 1 4.823 48ZM37.5 66a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0Z"/>
+  </g>
+  <g transform="translate(91 0)" fill="#dc1f3a" fill-rule="evenodd">
+    <path data-part="G" d="M26 0Q52 0 52 25V35H31.5V24Q31.5 17 26 17T20.5 24V77Q20.5 85 26 85 32.5 85 32.5 75V61H25.5V44H52V101H39L36 93Q31.5 102 20 102 0 102 0 76V26Q0 0 26 0Z"/>
+    <path data-part="R" transform="translate(59)" d="M0 1H29C45 1 51 8 51 25V31Q51 47 40 50 51 53 51 66V90Q51 98 52.5 101H32Q31 98 31 91V66Q31 59 24 59H20V101H0ZM20 18V42H24Q30.5 42 30.5 35V25Q30.5 18 24 18Z"/>
+    <path data-part="A" transform="translate(115.5)" d="M0 101L9 1H46L55 101H35L33.6 85H21.4L20 101ZM27 25L20.65 60A7 7 0 1 0 34.35 60L28 25Z"/>
+    <path data-part="P" transform="translate(175.5)" d="M0 1H28Q52 1 52 25V40Q52 65 28 65H20V101H0ZM20 18V48H24Q31.5 48 31.5 40V26Q31.5 18 24 18Z"/>
+    <path data-part="H" transform="translate(233)" d="M0 1H20V40H32V1H52V101H32V59H20V101H0Z"/>
+    <path data-part="Q" transform="translate(291.5)" d="M26 0C43 0 52 8.5 52 26V76Q52 86 47 92L55 100L44 111L33.5 101Q30 102 26 102Q0 102 0 76V26C0 8.5 9 0 26 0ZM26 17Q20.5 17 20.5 25V77Q20.5 85 26 85T31.5 77V25Q31.5 17 26 17Z"/>
+    <path data-part="L" transform="translate(350.5)" d="M0 1H20V83H41V101H0Z"/>
+    <path data-part="S" transform="translate(416.5)" d="M0 63H20.5V77Q20.5 85 27 85 32.5 85 32.5 78V74C32.5 65 26 61 17 54 6 45 .5 39 .5 25Q.5 0 27 0 52.5 0 52.5 24V35H32.5V24Q32.5 17 27 17 21.5 17 21.5 24C21.5 32 27 36 37 44 49 54 53.5 60 53.5 74Q53.5 102 26.5 102 0 102 0 76Z"/>
+    <path data-part="E" transform="translate(476.5)" d="M0 1H42V19H20V40H40V58H20V83H43V101H0Z"/>
+    <path data-part="R" transform="translate(525.5)" d="M0 1H29C45 1 51 8 51 25V31Q51 47 40 50 51 53 51 66V90Q51 98 52.5 101H32Q31 98 31 91V66Q31 59 24 59H20V101H0ZM20 18V42H24Q30.5 42 30.5 35V25Q30.5 18 24 18Z"/>
+    <path data-part="V" transform="translate(580)" d="M0 1H21L28 75L35 1H56L44.5 101H11.5Z"/>
+    <path data-part="E" transform="translate(640)" d="M0 1H42V19H20V40H40V58H20V83H43V101H0Z"/>
+    <path data-part="R" transform="translate(689)" d="M0 1H29C45 1 51 8 51 25V31Q51 47 40 50 51 53 51 66V90Q51 98 52.5 101H32Q31 98 31 91V66Q31 59 24 59H20V101H0ZM20 18V42H24Q30.5 42 30.5 35V25Q30.5 18 24 18Z"/>
+  </g>
+</svg>

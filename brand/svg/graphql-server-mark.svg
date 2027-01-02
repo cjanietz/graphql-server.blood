@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 76 106" role="img" aria-label="GraphQL Server mark">
+  <title>GraphQL Server mark</title>
+  <g fill="#dc1f3a" fill-rule="evenodd">
+    <path data-part="tip" d="M30.804 3A6 6 0 0 1 41.196 3L53.898 25H18.102Z"/>
+    <path data-part="G" d="M13.483 33H58.517L67.177 48H36A18 18 0 1 0 51.588 75H42A9 9 0 1 1 42 57H70.857A36 36 0 1 1 4.823 48ZM37.5 66a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0Z"/>
+  </g>
+</svg>
