@@ -28,7 +28,7 @@ check("graphql", "https://github.com/cjanietz/graphql.blood.git",
       "30fbbfd4ea0c5a1f53e56c1f64cb845a2b76735c", "0.1.1",
       hash="blake3:c10d61b7de005b5de7fbd7e22e6ab111baf5a55817fc3f5ce0ad5524fcc7109c")
 if mode == "git":
-    check("graphql_server", sys.argv[2], sys.argv[3], "0.1.1", deps=["graphql"])
+    check("graphql_server", sys.argv[2], sys.argv[3], "0.1.2", deps=["graphql"])
 elif mode == "http":
     native = ("https://github.com/anomalyco/blood.git",
               "427981f4d5a53da52eaa1f70b75170bd23c2de46", "0.1.0")

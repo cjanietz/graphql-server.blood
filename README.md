@@ -11,11 +11,11 @@ Clang 16 or newer. The [setup guide](docs/development.md#isolate-blood-0025)
 shows how to select them in an isolated shell. From a client package, run
 
 ```sh
-blood pkg add github:cjanietz/graphql-server.blood --name=graphql_server --tag=v0.1.1
+blood pkg add github:cjanietz/graphql-server.blood --name=graphql_server --tag=v0.1.2
 blood pkg lock
 ```
 
-Commit the client lockfile to keep the resolved server and parser revisions.
+Commit the client lockfile to keep the resolved server and GraphQL revisions.
 The core requires no grants. To try it from an empty directory, first create
 `package.blood` containing `Package { name: "client" }`, run the commands
 above, then save the [query example](examples/query.blood.example) as
@@ -43,7 +43,7 @@ sh tests/consumer.sh
 ```
 
 The [basic example](examples/basic.blood.example) checks that
-`graphql_server.version()` returns `"0.1.1"` without requiring any grants.
+`graphql_server.version()` returns `"0.1.2"` without requiring any grants.
 
 See [development](docs/development.md) for setup and local Git exclusions.
 

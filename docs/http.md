@@ -2,13 +2,13 @@
 
 ## Run the example from GitHub
 
-Use one checkout for both 0.1.1 packages. On Blood 0.0.25, adding
+Use one checkout for both 0.1.2 packages. On Blood 0.0.25, adding
 `graphql_server_http` with `--path=http` requires a root `workspace.blood`
 to resolve its `graphql_server` dependency. The repository root is the core
 package. The example stages both as named members of the client workspace.
 
 ```sh
-git clone --branch v0.1.1 --single-branch https://github.com/cjanietz/graphql-server.blood.git
+git clone --branch v0.1.2 --single-branch https://github.com/cjanietz/graphql-server.blood.git
 cd graphql-server.blood
 git rev-parse HEAD
 ```

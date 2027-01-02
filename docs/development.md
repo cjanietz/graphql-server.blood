@@ -72,8 +72,8 @@ byte with the tracked locks. The scripts disable Git during offline replay
 so a local mirror cannot silently restore a missing package or receipt.
 Verification runs frozen check, lint, debug and release
 tests. `BLOOD_NO_VERDICT_CACHE=1` makes each invocation execute its tests
-even when the build is warm. Each build runs [25 named tests](../tests/core-tests.txt), comprising
-24 server cases and the parser's inline `graphql.viewer query`. The two
+even when the build is warm. Each build runs [29 named tests](../tests/core-tests.txt), comprising
+28 server cases and GraphQL's inline `graphql.viewer query`. The two
 temporary workspaces run seven direct and four HTTP tests, followed by a
 Python loopback matrix. Node.js and OpenSpec are unnecessary. The optional
 GraphQL.js reference refresh uses a separate directory.

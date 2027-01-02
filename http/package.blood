@@ -1,6 +1,6 @@
 Package {
     name: "graphql_server_http"
-    version: "0.1.1"
+    version: "0.1.2"
     deps: [
         Dep { name: "graphql_server", caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

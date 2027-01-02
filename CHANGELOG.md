@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - Schema compilation and whole-document validation use the pinned GraphQL
   library. The server rejects conflicting nested selections and invalid SDL
